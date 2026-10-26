@@ -149,7 +149,7 @@ impl KitlaneApp {
                             ui.label(format!("Inventory: {}", if self.settings.scan_on_startup { "Scan on launch" } else { "Manual scans" }));
                             ui.add_space(20.0);
                             theme::toggle(ui, &mut self.setup_pair, "Open Devices to pair another computer after setup");
-                            caption(ui, "Optional. Pairing needs a local service and an owner-issued grant. No inventory is shared during setup.", p);
+                            caption(ui, "Optional. Sign in to the same Google account on both computers, then pair them with a short code. No inventory is shared during setup.", p);
                         }
                     });
                 });
