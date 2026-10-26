@@ -35,8 +35,24 @@ impl KitlaneApp {
                 }
             }
         });
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!self.sync.busy && self.worker.is_some(), egui::Button::new("Refresh devices")).clicked() {
+                self.send_sync(Command::RefreshDevices);
+            }
+            if self.sync.busy {
+                theme::activity(ui);
+                ui.label("Updating connected devices…");
+            }
+        });
+        if let Some(message) = &self.sync.message {
+            ui.add(egui::Label::new(message).wrap());
+        }
         ui.add_space(24.0);
         if self.paired_devices.is_empty() {
+            if self.sync.busy {
+                return;
+            }
             let height = (ui.ctx().content_rect().height() - 230.0).max(280.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), height),

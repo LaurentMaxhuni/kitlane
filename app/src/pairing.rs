@@ -9,7 +9,6 @@ impl KitlaneApp {
             return;
         }
         self.pairing = Some(PairingStep::Service);
-        self.sync.message = None;
     }
     fn close_pairing(&mut self) {
         self.pairing = None;

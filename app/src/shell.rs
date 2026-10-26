@@ -357,6 +357,7 @@ impl KitlaneApp {
                         .iter()
                         .any(|d| !self.paired_devices.iter().any(|old| old.id == d.id));
                     self.sync.busy = false;
+                    self.sync.message = None;
                     self.paired_devices = devices;
                     self.peers
                         .retain(|peer| self.paired_devices.iter().any(|d| d.id == peer.device.id));
@@ -482,6 +483,55 @@ impl eframe::App for KitlaneApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rendered_text(app: &mut KitlaneApp, width: f32, height: f32) -> Vec<(String, egui::Rect, egui::Rect)> {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx, app.dark);
+        egui_extras::install_image_loaders(&ctx);
+        let mut text = Vec::new();
+        for frame in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput {
+                time: Some(frame as f64),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))),
+                ..Default::default()
+            }, |ui| app.content(ui));
+            text = output.shapes.iter().filter_map(|clipped| {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    Some((text.galley.text().to_owned(), text.galley.rect.translate(text.pos.to_vec2()), clipped.clip_rect))
+                } else { None }
+            }).collect();
+            output.textures_delta.clear();
+        }
+        text
+    }
+
+    #[test]
+    fn device_refresh_failure_is_visible_and_survives_opening_pairing() {
+        let ctx = egui::Context::default();
+        let (worker, commands, events) = worker::test_worker();
+        let mut app = KitlaneApp::preview(1, false, "empty");
+        app.worker = Some(worker);
+        events.send(Event::AccountReady(account())).unwrap();
+        app.receive_events(&ctx);
+        assert!(matches!(commands.try_recv().unwrap(), Command::RefreshDevices));
+        events.send(Event::SyncFailed("Device service unavailable".into())).unwrap();
+        app.receive_events(&ctx);
+        let text = rendered_text(&mut app, 1000.0, 700.0);
+        assert!(text.iter().any(|(text, rect, clip)| text == "Device service unavailable" && clip.contains_rect(*rect)));
+        app.open_pairing();
+        assert_eq!(app.sync.message.as_deref(), Some("Device service unavailable"));
+        app.pairing = None;
+        app.send_sync(Command::RefreshDevices);
+        assert!(matches!(commands.try_recv().unwrap(), Command::RefreshDevices));
+        assert!(app.sync.busy);
+        assert!(commands.try_recv().is_err(), "Retry must not upload inventory");
+        events.send(Event::Devices(Vec::new())).unwrap();
+        app.receive_events(&ctx);
+        assert!(!app.sync.busy);
+        assert!(app.sync.message.is_none());
+    }
+
     fn account() -> kitlane_account_client::Account {
         kitlane_account_client::Account {
             account_id: kitlane_core::new_device_id(),
