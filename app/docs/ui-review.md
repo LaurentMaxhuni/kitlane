@@ -1,5 +1,11 @@
 # Native UI review
 
+## Audit regression fixtures — 2026-10-26
+
+`--page pair-consent --state generated` renders a synthetic, unexpired generated code; `pair-review --state normal` renders an entered code. Check both themes for readable glyphs. Devices `error` and `loading` now exercise sync feedback with a paired peer; `long` exercises a long peer name. Worker actions remain disabled.
+
+Run automated captures using `Start-Process -WindowStyle Hidden`, with stdout/stderr redirected to files, to avoid interrupting desktop use. Wait for completion and check the exit code. Font-width, compact first-row/publisher visibility, search-count clipping, device retry clicks and Library wheel scrolling have headless regression coverage in the Rust tests.
+
 `ui-preview` renders the actual Kitlane egui shell in a native eframe window using sanitized fixtures. It is available only in debug builds. It does not construct the production app, start inventory workers, read a vault, or connect to sync services.
 
 Run from `app` with an absolute PNG output path. Create the output directory first:

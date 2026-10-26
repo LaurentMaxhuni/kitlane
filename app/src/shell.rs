@@ -190,10 +190,28 @@ impl KitlaneApp {
             app.sync.consent = true;
             app.sync.code_input = "ABCD2345".into();
         }
-        if page == 1 && state == "normal" {
+        if page == 8 && state == "generated" {
+            app.sync.creating_code = true;
+            app.sync.generated = Some(kitlane_account_client::PairCode {
+                code: "ABCD2345".into(),
+                expires_at: kitlane_account_client::now() + 300,
+            });
+        }
+        if page == 1 && state == "loading" {
+            app.sync.busy = true;
+        }
+        if page == 1 && state == "error" {
+            app.error = None;
+            app.sync.message =
+                Some("Cannot reach the account service. Refresh devices to try again.".into());
+        }
+        if page == 1 && state != "empty" {
             let mut peer = app.snapshot.clone().unwrap();
             peer.device.id = kitlane_core::new_device_id();
             peer.device.name = "Design laptop".into();
+            if state == "long" {
+                peer.device.name = "A very long device name ".repeat(5);
+            }
             peer.device.platform = Platform::Macos;
             peer.scanned_at_unix_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -565,6 +583,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn library_coverage_footer_is_reachable_after_scrolling() {
+        let ctx = egui::Context::default();
+        let mut app = KitlaneApp::preview(0, false, "reduced");
+        rendered_text(&ctx, &mut app, 1000.0, 700.0);
+        let mut footer_visible = false;
+        for frame in 3..7 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(frame as f64),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 700.0),
+                    )),
+                    events: if frame == 3 {
+                        vec![
+                            egui::Event::PointerMoved(egui::pos2(900.0, 100.0)),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0.0, -10000.0),
+                                phase: egui::TouchPhase::Move,
+                                modifiers: Default::default(),
+                            },
+                        ]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                },
+                |ui| app.content(ui),
+            );
+            footer_visible = output.shapes.iter().any(|clipped| {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    text.galley.text() == "About availability & scan coverage"
+                        && clipped
+                            .clip_rect
+                            .contains_rect(text.galley.rect.translate(text.pos.to_vec2()))
+                } else {
+                    false
+                }
+            });
+            output.textures_delta.clear();
+        }
+        assert!(
+            footer_visible,
+            "Coverage must remain reachable when the outer Library scrolls"
+        );
     }
 
     #[test]

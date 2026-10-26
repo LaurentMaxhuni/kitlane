@@ -579,7 +579,8 @@ impl KitlaneApp {
             );
         } else {
             let row_width = ui.available_width().max(740.0);
-            let height = (ui.clip_rect().bottom() - ui.cursor().top() - 20.0).max(120.0);
+            let content_offset = ui.cursor().top() - ui.max_rect().top();
+            let height = (height - content_offset - 20.0).max(120.0);
             Frame::new()
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0, p.border))
