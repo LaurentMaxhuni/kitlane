@@ -50,6 +50,11 @@ pub fn install_fonts(ctx: &egui::Context) {
         .entry(FontFamily::Proportional)
         .or_default()
         .insert(0, "Inter".into());
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .push("Inter".into());
     let mut display_fonts = vec!["Sora".into()];
     display_fonts.extend(fonts.families[&FontFamily::Proportional].clone());
     fonts
@@ -324,6 +329,26 @@ pub fn icon_image(kind: Icon, size: f32, color: Color32) -> egui::Image<'static>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_codes_have_visible_glyphs_in_both_themes() {
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            apply(&ctx, dark);
+            let mut widths = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for size in [24.0, 32.0] {
+                    let galley = ui.fonts_mut(|fonts| {
+                        fonts.layout_no_wrap("ABCD2345".into(), FontId::monospace(size), Color32::WHITE)
+                    });
+                    widths.push(galley.size().x);
+                }
+            });
+            output.textures_delta.clear();
+            assert!(widths.iter().all(|width| *width > 80.0), "Code widths: {widths:?}");
+        }
+    }
 
     #[test]
     fn radio_choices_align_vertically() {
