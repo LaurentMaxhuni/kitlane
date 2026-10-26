@@ -484,26 +484,87 @@ impl eframe::App for KitlaneApp {
 mod tests {
     use super::*;
 
-    fn rendered_text(app: &mut KitlaneApp, width: f32, height: f32) -> Vec<(String, egui::Rect, egui::Rect)> {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        crate::theme::apply(&ctx, app.dark);
-        egui_extras::install_image_loaders(&ctx);
+    fn rendered_text(
+        ctx: &egui::Context,
+        app: &mut KitlaneApp,
+        width: f32,
+        height: f32,
+    ) -> Vec<(String, egui::Rect, egui::Rect)> {
+        crate::theme::install_fonts(ctx);
+        crate::theme::apply(ctx, app.dark);
+        egui_extras::install_image_loaders(ctx);
         let mut text = Vec::new();
         for frame in 0..3 {
-            let mut output = ctx.run_ui(egui::RawInput {
-                time: Some(frame as f64),
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))),
-                ..Default::default()
-            }, |ui| app.content(ui));
-            text = output.shapes.iter().filter_map(|clipped| {
-                if let egui::Shape::Text(text) = &clipped.shape {
-                    Some((text.galley.text().to_owned(), text.galley.rect.translate(text.pos.to_vec2()), clipped.clip_rect))
-                } else { None }
-            }).collect();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(frame as f64),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, height),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.content(ui),
+            );
+            text = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| {
+                    if let egui::Shape::Text(text) = &clipped.shape {
+                        Some((
+                            text.galley.text().to_owned(),
+                            text.galley.rect.translate(text.pos.to_vec2()),
+                            clipped.clip_rect,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             output.textures_delta.clear();
         }
         text
+    }
+
+    #[test]
+    fn compact_library_shows_first_app_without_scrolling() {
+        for dark in [false, true] {
+            for height in [360.0, 640.0] {
+                let mut app = KitlaneApp::preview(0, dark, "normal");
+                let text = rendered_text(&egui::Context::default(), &mut app, 480.0, height);
+                assert!(
+                    text.iter()
+                        .any(|(text, rect, clip)| text.contains("Visual Studio Code")
+                            && clip.contains_rect(*rect)),
+                    "First app must be visible at 480×{height}, dark={dark}"
+                );
+                assert!(
+                    text.iter()
+                        .any(|(text, rect, clip)| text.contains("Microsoft Corporation")
+                            && clip.contains_rect(*rect)),
+                    "First app publisher must be visible at 480×{height}, dark={dark}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn library_result_count_fits_inside_its_clip_rectangle() {
+        for dark in [false, true] {
+            for (width, height) in [(480.0, 360.0), (480.0, 640.0), (1360.0, 900.0)] {
+                let mut app = KitlaneApp::preview(0, dark, "normal");
+                let text = rendered_text(&egui::Context::default(), &mut app, width, height);
+                assert!(
+                    text.iter().any(|(text, rect, clip)| text == "7 apps shown"
+                        && egui::Rect::from_min_max(
+                            clip.min,
+                            egui::pos2(clip.right() - 12.0, clip.bottom())
+                        )
+                        .contains_rect(*rect)),
+                    "Result count must fit at {width}×{height}, dark={dark}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -514,18 +575,70 @@ mod tests {
         app.worker = Some(worker);
         events.send(Event::AccountReady(account())).unwrap();
         app.receive_events(&ctx);
-        assert!(matches!(commands.try_recv().unwrap(), Command::RefreshDevices));
-        events.send(Event::SyncFailed("Device service unavailable".into())).unwrap();
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::RefreshDevices
+        ));
+        events
+            .send(Event::SyncFailed("Device service unavailable".into()))
+            .unwrap();
         app.receive_events(&ctx);
-        let text = rendered_text(&mut app, 1000.0, 700.0);
-        assert!(text.iter().any(|(text, rect, clip)| text == "Device service unavailable" && clip.contains_rect(*rect)));
+        let text = rendered_text(&ctx, &mut app, 1000.0, 700.0);
+        assert!(
+            text.iter()
+                .any(|(text, rect, clip)| text == "Device service unavailable"
+                    && clip.contains_rect(*rect))
+        );
+        let retry = text
+            .iter()
+            .find(|(text, _, _)| text == "Refresh devices")
+            .unwrap()
+            .1
+            .center();
         app.open_pairing();
-        assert_eq!(app.sync.message.as_deref(), Some("Device service unavailable"));
+        assert_eq!(
+            app.sync.message.as_deref(),
+            Some("Device service unavailable")
+        );
         app.pairing = None;
-        app.send_sync(Command::RefreshDevices);
-        assert!(matches!(commands.try_recv().unwrap(), Command::RefreshDevices));
+        for time in [3.0, 4.0] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 700.0),
+                    )),
+                    events: vec![
+                        egui::Event::PointerMoved(retry),
+                        egui::Event::PointerButton {
+                            pos: retry,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: Default::default(),
+                        },
+                        egui::Event::PointerButton {
+                            pos: retry,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| app.content(ui),
+            );
+            output.textures_delta.clear();
+        }
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::RefreshDevices
+        ));
         assert!(app.sync.busy);
-        assert!(commands.try_recv().is_err(), "Retry must not upload inventory");
+        assert!(
+            commands.try_recv().is_err(),
+            "Retry must not upload inventory"
+        );
         events.send(Event::Devices(Vec::new())).unwrap();
         app.receive_events(&ctx);
         assert!(!app.sync.busy);

@@ -340,13 +340,20 @@ mod tests {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 for size in [24.0, 32.0] {
                     let galley = ui.fonts_mut(|fonts| {
-                        fonts.layout_no_wrap("ABCD2345".into(), FontId::monospace(size), Color32::WHITE)
+                        fonts.layout_no_wrap(
+                            "ABCD2345".into(),
+                            FontId::monospace(size),
+                            Color32::WHITE,
+                        )
                     });
                     widths.push(galley.size().x);
                 }
             });
             output.textures_delta.clear();
-            assert!(widths.iter().all(|width| *width > 80.0), "Code widths: {widths:?}");
+            assert!(
+                widths.iter().all(|width| *width > 80.0),
+                "Code widths: {widths:?}"
+            );
         }
     }
 

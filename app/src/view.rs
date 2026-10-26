@@ -248,10 +248,9 @@ impl KitlaneApp {
                 .frame(
                     Frame::new()
                         .fill(p.surface)
-                        .inner_margin(Margin::symmetric(20, 12)),
+                        .inner_margin(Margin::symmetric(16, 4)),
                 )
                 .show(ui, |ui| {
-                    ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| self.navigation(ui, true));
                 });
         } else {
@@ -278,7 +277,7 @@ impl KitlaneApp {
             .frame(
                 Frame::new()
                     .fill(p.bg)
-                    .inner_margin(if compact { 20 } else { 32 }),
+                    .inner_margin(if compact { 12 } else { 32 }),
             )
             .show(ui, |ui| {
                 if let Some(error) = &self.error {
@@ -327,13 +326,28 @@ impl KitlaneApp {
 
     fn library_view(&mut self, ui: &mut egui::Ui, height: f32) {
         let p = theme::palette(self.dark);
+        let compact = ui.available_width() < 600.0 || height < 500.0;
+        let short = ui.ctx().content_rect().height() < 500.0;
+        if compact {
+            ui.style_mut().spacing.button_padding.y = 5.0;
+            ui.style_mut().spacing.interact_size.y = if short { 24.0 } else { 30.0 };
+        }
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                caption(ui, "YOUR WORKSPACE", p);
-                ui.heading("Your library");
-                ui.label(
-                    RichText::new("Your tools. One place to keep them together.").color(p.muted),
-                );
+                if !compact {
+                    caption(ui, "YOUR WORKSPACE", p);
+                }
+                if short {
+                    ui.label(RichText::new("Your library").size(22.0).strong());
+                } else {
+                    ui.heading("Your library");
+                }
+                if !compact {
+                    ui.label(
+                        RichText::new("Your tools. One place to keep them together.")
+                            .color(p.muted),
+                    );
+                }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.set_min_width(ui.available_width());
@@ -349,7 +363,7 @@ impl KitlaneApp {
                 } else {
                     Stroke::new(1.0, p.border)
                 })
-                .min_size(Vec2::new(148.0, 42.0));
+                .min_size(Vec2::new(148.0, if short { 30.0 } else { 42.0 }));
                 if ui
                     .add_enabled(!self.scanning && self.worker.is_some(), button)
                     .clicked()
@@ -358,7 +372,7 @@ impl KitlaneApp {
                 }
             });
         });
-        ui.add_space(28.0);
+        ui.add_space(if compact { 8.0 } else { 28.0 });
         let count = self
             .snapshot
             .as_ref()
@@ -368,107 +382,140 @@ impl KitlaneApp {
             .iter()
             .filter(|m| matches!(m, MatchOutcome::Matched(_)))
             .count();
-        card(p).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                Frame::new()
-                    .fill(p.selected)
-                    .corner_radius(10)
-                    .inner_margin(12)
-                    .show(ui, |ui| {
-                        theme::icon(ui, Icon::Monitor, 26.0, p.info_text);
-                    });
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    let reserve = if ui.available_width() > 500.0 {
-                        280.0
-                    } else {
-                        120.0
-                    };
-                    ui.set_max_width((ui.available_width() - reserve).max(80.0));
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                self.device
-                                    .as_ref()
-                                    .map_or("This computer", |device| &device.name),
+        if compact {
+            if !short {
+                ui.horizontal(|ui| {
+                    let counts = format!("{count} apps · {known} matched");
+                    let reserve = ui
+                        .fonts_mut(|fonts| {
+                            fonts.layout_no_wrap(
+                                counts.clone(),
+                                egui::FontId::proportional(12.0),
+                                p.muted,
                             )
-                            .size(16.0)
-                            .strong(),
+                        })
+                        .size()
+                        .x;
+                    let width =
+                        (ui.available_width() - reserve - ui.spacing().item_spacing.x).max(0.0);
+                    ui.add_sized(
+                        [width, 24.0],
+                        egui::Label::new(
+                            self.device
+                                .as_ref()
+                                .map_or("This computer", |device| device.name.as_str()),
                         )
+                        .halign(egui::Align::Min)
                         .truncate(),
                     );
-                    caption(
-                        ui,
-                        self.device.as_ref().map_or(
-                            "Reading your local setup…".to_owned(),
-                            |device| {
-                                format!("{} · {}", device.platform.label(), device.architecture)
-                            },
-                        ),
-                        p,
-                    );
+                    caption(ui, counts, p);
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(96.0, 60.0),
-                        egui::Layout::top_down(egui::Align::RIGHT),
-                        |ui| {
-                            ui.set_min_size(Vec2::new(96.0, 60.0));
-                            ui.label(RichText::new(count.to_string()).size(26.0).strong());
-                            caption(ui, "installed apps", p);
-                        },
-                    );
-                    if ui.available_width() > 100.0 {
-                        ui.add_space(24.0);
+                ui.add_space(8.0);
+            }
+        } else {
+            card(p).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    Frame::new()
+                        .fill(p.selected)
+                        .corner_radius(10)
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            theme::icon(ui, Icon::Monitor, 26.0, p.info_text);
+                        });
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        let reserve = if ui.available_width() > 500.0 {
+                            280.0
+                        } else {
+                            120.0
+                        };
+                        ui.set_max_width((ui.available_width() - reserve).max(80.0));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    self.device
+                                        .as_ref()
+                                        .map_or("This computer", |device| &device.name),
+                                )
+                                .size(16.0)
+                                .strong(),
+                            )
+                            .truncate(),
+                        );
+                        caption(
+                            ui,
+                            self.device.as_ref().map_or(
+                                "Reading your local setup…".to_owned(),
+                                |device| {
+                                    format!("{} · {}", device.platform.label(), device.architecture)
+                                },
+                            ),
+                            p,
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.allocate_ui_with_layout(
-                            Vec2::new(110.0, 60.0),
+                            Vec2::new(96.0, 60.0),
                             egui::Layout::top_down(egui::Align::RIGHT),
                             |ui| {
-                                ui.set_min_size(Vec2::new(110.0, 60.0));
-                                ui.label(RichText::new(known.to_string()).size(26.0).strong());
-                                caption(ui, "catalog matches", p);
+                                ui.set_min_size(Vec2::new(96.0, 60.0));
+                                ui.label(RichText::new(count.to_string()).size(26.0).strong());
+                                caption(ui, "installed apps", p);
                             },
                         );
-                    }
-                });
-            });
-        });
-        ui.add_space(24.0);
-        ui.horizontal(|ui| {
-            Frame::new()
-                .fill(p.surface)
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(8)
-                .inner_margin(Margin::symmetric(12, 7))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        theme::icon(ui, Icon::Search, 18.0, p.muted);
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.query)
-                                    .frame(Frame::NONE)
-                                    .desired_width((ui.available_width() - 130.0).max(150.0))
-                                    .hint_text("Search apps or publishers"),
-                            )
-                            .changed()
-                        {
-                            self.filter_rows();
+                        if ui.available_width() > 100.0 {
+                            ui.add_space(24.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(110.0, 60.0),
+                                egui::Layout::top_down(egui::Align::RIGHT),
+                                |ui| {
+                                    ui.set_min_size(Vec2::new(110.0, 60.0));
+                                    ui.label(RichText::new(known.to_string()).size(26.0).strong());
+                                    caption(ui, "catalog matches", p);
+                                },
+                            );
                         }
                     });
                 });
+            });
+            ui.add_space(24.0);
+        }
+        ui.horizontal(|ui| {
+            // Floating page scrollbars overlap content at the trailing edge.
+            ui.set_max_width((ui.available_width() - 12.0).max(0.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.set_min_width(ui.available_width());
                 if self.scanning {
-                    theme::activity(ui);
                     ui.label(RichText::new("Scanning…").size(12.0).color(p.muted));
+                    theme::activity(ui);
                 } else {
                     caption(ui, format!("{} apps shown", self.rows.len()), p);
                 }
+                Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(12, if compact { 4 } else { 7 }))
+                    .show(ui, |ui| {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            theme::icon(ui, Icon::Search, 18.0, p.muted);
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.query)
+                                        .frame(Frame::NONE)
+                                        .desired_width(ui.available_width())
+                                        .hint_text("Search apps or publishers"),
+                                )
+                                .changed()
+                            {
+                                self.filter_rows();
+                            }
+                        });
+                    });
             });
         });
-        ui.add_space(12.0);
+        ui.add_space(if compact { 8.0 } else { 12.0 });
         ui.horizontal_wrapped(|ui| {
             for (filter, label) in [
                 (LibraryFilter::All, "All apps"),
@@ -488,7 +535,7 @@ impl KitlaneApp {
                 self.filter_rows();
             }
         });
-        ui.add_space(12.0);
+        ui.add_space(if compact { 8.0 } else { 12.0 });
         self.library_details(ui);
         if self.cached {
             caption(
@@ -532,7 +579,7 @@ impl KitlaneApp {
             );
         } else {
             let row_width = ui.available_width().max(740.0);
-            let height = (height - 440.0).max(120.0);
+            let height = (ui.clip_rect().bottom() - ui.cursor().top() - 20.0).max(120.0);
             Frame::new()
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0, p.border))
@@ -559,30 +606,42 @@ impl KitlaneApp {
                                 .columns(egui_extras::Column::exact(90.0).clip(true), 3)
                                 .max_scroll_height(height)
                                 .auto_shrink([false, false])
-                                .header(44.0, |mut row| {
-                                    for label in
-                                        ["APPLICATION", "VERSION", "WINDOWS", "MACOS", "LINUX"]
-                                    {
-                                        row.col(|ui| {
-                                            ui.label(
-                                                RichText::new(label).size(10.0).color(p.muted),
-                                            );
-                                        });
-                                    }
-                                })
+                                .header(
+                                    if short {
+                                        22.0
+                                    } else if compact {
+                                        28.0
+                                    } else {
+                                        44.0
+                                    },
+                                    |mut row| {
+                                        for label in
+                                            ["APPLICATION", "VERSION", "WINDOWS", "MACOS", "LINUX"]
+                                        {
+                                            row.col(|ui| {
+                                                ui.label(
+                                                    RichText::new(label).size(10.0).color(p.muted),
+                                                );
+                                            });
+                                        }
+                                    },
+                                )
                                 .body(|body| {
-                                    body.rows(72.0, self.rows.len(), |mut row| {
-                                        let index = self.rows[row.index()];
-                                        let app = &snapshot.apps[index];
-                                        row.col(|ui| {
-                                            logos::show(
-                                                ui,
-                                                app,
-                                                self.matches.get(index),
-                                                p,
-                                                self.local_icons.get(&app.id),
-                                            );
-                                            ui.allocate_ui_with_layout(
+                                    body.rows(
+                                        if compact { 60.0 } else { 72.0 },
+                                        self.rows.len(),
+                                        |mut row| {
+                                            let index = self.rows[row.index()];
+                                            let app = &snapshot.apps[index];
+                                            row.col(|ui| {
+                                                logos::show(
+                                                    ui,
+                                                    app,
+                                                    self.matches.get(index),
+                                                    p,
+                                                    self.local_icons.get(&app.id),
+                                                );
+                                                ui.allocate_ui_with_layout(
                                                 Vec2::new(ui.available_width(), 42.0),
                                                 egui::Layout::top_down(egui::Align::LEFT),
                                                 |ui| {
@@ -671,70 +730,82 @@ impl KitlaneApp {
                                                     ));
                                                 },
                                             );
-                                        });
-                                        row.col(|ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(
-                                                        app.version.as_deref().unwrap_or("Unknown"),
-                                                    )
-                                                    .size(12.0)
-                                                    .color(p.muted),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(
-                                                app.version.as_deref().unwrap_or("Version unknown"),
-                                            );
-                                        });
-                                        for platform in
-                                            [Platform::Windows, Platform::Macos, Platform::Linux]
-                                        {
+                                            });
                                             row.col(|ui| {
-                                                if let Some(MatchOutcome::Matched(product)) =
-                                                    self.matches.get(index)
-                                                {
-                                                    let support = product.support(platform);
-                                                    let color = if support.availability
-                                                        == Availability::Available
-                                                    {
-                                                        p.success_text
-                                                    } else {
-                                                        p.muted
-                                                    };
-                                                    if let Some(evidence) = support.evidence.first()
-                                                    {
-                                                        ui.add(
-                                                            egui::Hyperlink::from_label_and_url(
-                                                                RichText::new(
-                                                                    support.availability.label(),
-                                                                )
-                                                                .size(11.0)
-                                                                .color(color),
-                                                                &evidence.url,
-                                                            ),
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(
+                                                            app.version
+                                                                .as_deref()
+                                                                .unwrap_or("Unknown"),
                                                         )
-                                                        .on_hover_text(&support.compatibility_note);
+                                                        .size(12.0)
+                                                        .color(p.muted),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(
+                                                    app.version
+                                                        .as_deref()
+                                                        .unwrap_or("Version unknown"),
+                                                );
+                                            });
+                                            for platform in [
+                                                Platform::Windows,
+                                                Platform::Macos,
+                                                Platform::Linux,
+                                            ] {
+                                                row.col(|ui| {
+                                                    if let Some(MatchOutcome::Matched(product)) =
+                                                        self.matches.get(index)
+                                                    {
+                                                        let support = product.support(platform);
+                                                        let color = if support.availability
+                                                            == Availability::Available
+                                                        {
+                                                            p.success_text
+                                                        } else {
+                                                            p.muted
+                                                        };
+                                                        if let Some(evidence) =
+                                                            support.evidence.first()
+                                                        {
+                                                            ui.add(
+                                                                egui::Hyperlink::from_label_and_url(
+                                                                    RichText::new(
+                                                                        support
+                                                                            .availability
+                                                                            .label(),
+                                                                    )
+                                                                    .size(11.0)
+                                                                    .color(color),
+                                                                    &evidence.url,
+                                                                ),
+                                                            )
+                                                            .on_hover_text(
+                                                                &support.compatibility_note,
+                                                            );
+                                                        } else {
+                                                            ui.label(
+                                                                RichText::new("Unknown")
+                                                                    .size(11.0)
+                                                                    .color(p.muted),
+                                                            );
+                                                        }
                                                     } else {
                                                         ui.label(
                                                             RichText::new("Unknown")
                                                                 .size(11.0)
                                                                 .color(p.muted),
+                                                        )
+                                                        .on_hover_text(
+                                                            "No catalog metadata association.",
                                                         );
                                                     }
-                                                } else {
-                                                    ui.label(
-                                                        RichText::new("Unknown")
-                                                            .size(11.0)
-                                                            .color(p.muted),
-                                                    )
-                                                    .on_hover_text(
-                                                        "No catalog metadata association.",
-                                                    );
-                                                }
-                                            });
-                                        }
-                                    })
+                                                });
+                                            }
+                                        },
+                                    )
                                 });
                         });
                 });

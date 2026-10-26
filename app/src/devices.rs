@@ -37,7 +37,13 @@ impl KitlaneApp {
         });
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(!self.sync.busy && self.worker.is_some(), egui::Button::new("Refresh devices")).clicked() {
+            if ui
+                .add_enabled(
+                    !self.sync.busy && self.worker.is_some(),
+                    egui::Button::new("Refresh devices"),
+                )
+                .clicked()
+            {
                 self.send_sync(Command::RefreshDevices);
             }
             if self.sync.busy {
