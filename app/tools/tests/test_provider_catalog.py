@@ -101,5 +101,25 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(output.read_bytes(), first)
 
 
+    def test_checked_in_winget_links_match_their_recorded_homepage_evidence(self):
+        catalog = Path(__file__).parents[2] / 'core' / 'catalog'
+        links = json.loads((catalog / 'provider-links.json').read_text(encoding='utf-8'))
+        evidence = json.loads((catalog / 'provider-link-evidence.json').read_text(encoding='utf-8'))
+        seen = set()
+        for entry in evidence['links']:
+            self.assertEqual(importer.homepage(entry['package_url']), entry['package_url'])
+            self.assertTrue(entry['manifest'].startswith(
+                'https://raw.githubusercontent.com/microsoft/winget-pkgs/master/manifests/'))
+            self.assertTrue(entry['providers'])
+            for item in entry['providers']:
+                key = item['key']
+                self.assertTrue(item['rule'].startswith(('exact default name', 'reviewed individually')))
+                self.assertNotIn(key, seen)
+                seen.add(key)
+                self.assertEqual(links[key], 'winget:' + entry['winget'])
+                # Channel and versioned casks never join a stable identity.
+                self.assertNotRegex(key, r'@|(^|-)(alpha|beta|nightly|dev|canary|insiders?|preview)(-|$)')
+
+
 if __name__ == '__main__':
     unittest.main()

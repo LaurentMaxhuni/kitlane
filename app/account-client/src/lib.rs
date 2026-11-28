@@ -73,6 +73,9 @@ impl Drop for Credentials {
     }
 }
 
+/// Wire name of `InventorySource::WindowsMsix`.
+const MSIX_WIRE: &str = "windows_msix";
+
 pub struct Client {
     http: Http,
     endpoint: String,
@@ -382,12 +385,30 @@ impl Client {
             Self::decode(self.request(Method::GET, "/v2/devices", None, true)?, 65536)?;
         self.validate_devices(result.devices)
     }
+    /// Whether the account service accepts MSIX/Store records. Services that
+    /// predate the `/v2/inventory/sources` capability reject unknown sources,
+    /// so any failure here means "not accepted" and those records stay local.
+    fn accepts_msix(&self) -> bool {
+        #[derive(Deserialize)]
+        struct Sources {
+            sources: Vec<String>,
+        }
+        self.request(Method::GET, "/v2/inventory/sources", None, false)
+            .and_then(|response| Self::decode::<Sources>(response, 4096))
+            .is_ok_and(|found| {
+                found.sources.len() <= 32 && found.sources.iter().any(|s| s == MSIX_WIRE)
+            })
+    }
     pub fn sync(&mut self, snapshot: &InventorySnapshot) -> Result<Vec<InventorySnapshot>, Error> {
         self.ensure()?;
         if snapshot.device.id != self.device.id || snapshot.validate().is_err() {
             return Err(Error::InvalidResponse);
         }
-        let value = serde_json::to_value(snapshot).map_err(|_| Error::InvalidResponse)?;
+        let mut upload = snapshot.clone();
+        if !self.accepts_msix() {
+            upload.apps.retain(|app| app.source.is_legacy_wire());
+        }
+        let value = serde_json::to_value(&upload).map_err(|_| Error::InvalidResponse)?;
         if value.to_string().len() > 4 * 1024 * 1024 {
             return Err(Error::InvalidResponse);
         }
@@ -397,8 +418,14 @@ impl Client {
         struct Peers {
             peers: Vec<InventorySnapshot>,
         }
+        // Services strip records older builds cannot decode unless asked.
         let peers: Peers = Self::decode(
-            self.request(Method::GET, "/v2/inventory", None, true)?,
+            self.request(
+                Method::GET,
+                &format!("/v2/inventory?sources={MSIX_WIRE}"),
+                None,
+                true,
+            )?,
             16 * 1024 * 1024,
         )?;
         if peers.peers.len() > 128

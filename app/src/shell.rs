@@ -1,5 +1,7 @@
 #[path = "account.rs"]
 mod account;
+#[path = "assistant.rs"]
+mod assistant;
 #[path = "chrome.rs"]
 mod chrome;
 #[path = "devices.rs"]
@@ -32,6 +34,7 @@ enum Page {
     #[default]
     Library,
     Devices,
+    Assistant,
     Settings,
 }
 
@@ -100,6 +103,13 @@ pub struct KitlaneApp {
     signing_in: bool,
     paired_devices: Vec<DeviceInfo>,
     features: features::Features,
+    installs: devices::InstallUi,
+    claude: assistant::ClaudeUi,
+    /// Indices into `plans` derived from user-confirmed AI matches.
+    ai_plan_entries: std::collections::BTreeSet<usize>,
+    /// Devices-page navigation target set by `open_proposal`.
+    proposal_focus: Option<kitlane_core::assistant::ProposalFocus>,
+    proposal_scrolled: bool,
 }
 
 impl KitlaneApp {
@@ -117,6 +127,7 @@ impl KitlaneApp {
             page: match page {
                 1 => Page::Devices,
                 2 => Page::Settings,
+                12 => Page::Assistant,
                 _ => Page::Library,
             },
             dark,
@@ -179,7 +190,7 @@ impl KitlaneApp {
             app.settings.onboarding_step = (page - 3).min(3) as u8;
             app.setup_name = "Studio workstation".into();
         }
-        if page >= 7 {
+        if (7..=11).contains(&page) {
             app.page = Page::Devices;
             app.pairing = Some(match page {
                 8 => PairingStep::Consent,
@@ -218,9 +229,29 @@ impl KitlaneApp {
                 .unwrap()
                 .as_secs()
                 .saturating_sub(900);
+            if state == "details" {
+                // A Windows peer with apps this computer lacks shows install proposals.
+                peer.device.name = "Home PC".into();
+                peer.device.platform = Platform::Windows;
+                if let Some(snapshot) = app.snapshot.as_mut() {
+                    snapshot.apps.truncate(1);
+                }
+            }
             app.paired_devices.push(peer.device.clone());
+            let peer_id = peer.device.id.clone();
             app.peers.push(peer);
             app.rebuild_plans();
+            if state == "details" {
+                app.proposal_focus = app
+                    .plans
+                    .iter()
+                    .find(|plan| plan.install.is_some())
+                    .and_then(|plan| plan.product_id.clone())
+                    .map(|product_id| kitlane_core::assistant::ProposalFocus {
+                        peer_device_id: peer_id,
+                        product_id,
+                    });
+            }
         }
         if page == 11 {
             app.account = None;
@@ -243,9 +274,11 @@ impl KitlaneApp {
 
     pub fn new(ctx: egui::Context) -> Self {
         let features = features::Features::start(ctx.clone());
+        let claude = assistant::ClaudeUi::start(ctx.clone());
         let worker = worker::start(ctx);
         Self {
             features,
+            claude,
             worker: Some(worker),
             auth_busy: true,
             ..Self::default()
@@ -273,6 +306,9 @@ impl KitlaneApp {
     fn receive_events(&mut self, ctx: &egui::Context) {
         if self.features.poll(ctx, self.device.as_ref()) && !self.scanning {
             self.scan();
+        }
+        if self.claude.poll() {
+            self.rebuild_plans();
         }
         loop {
             let event = self
@@ -439,10 +475,21 @@ impl KitlaneApp {
 
     fn rebuild_plans(&mut self) {
         self.plans.clear();
+        self.ai_plan_entries.clear();
         if let Some(snapshot) = &self.snapshot {
             match Catalog::bundled() {
                 Ok(catalog) => match planner::build_plan(&catalog, snapshot, &self.peers) {
-                    Ok(plans) => self.plans = plans,
+                    // Deterministic plan first; confirmed AI matches only upgrade Unknown entries.
+                    Ok(plans) => {
+                        (self.plans, self.ai_plan_entries) =
+                            kitlane_core::ai_match::apply_confirmed_matches(
+                                &catalog,
+                                snapshot,
+                                &self.peers,
+                                plans,
+                                &self.claude.store,
+                            )
+                    }
                     Err(error) => {
                         self.error = Some(format!("Cannot build compatibility plan: {error}"))
                     }
@@ -561,6 +608,28 @@ mod tests {
                         .any(|(text, rect, clip)| text.contains("Microsoft Corporation")
                             && clip.contains_rect(*rect)),
                     "First app publisher must be visible at 480×{height}, dark={dark}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_navigation_keeps_all_pages_on_one_row() {
+        for dark in [false, true] {
+            let mut app = KitlaneApp::preview(0, dark, "normal");
+            let text = rendered_text(&egui::Context::default(), &mut app, 480.0, 360.0);
+            let top = |label: &str| {
+                text.iter()
+                    .find(|(text, rect, clip)| text == label && clip.contains_rect(*rect))
+                    .map(|(_, rect, _)| rect.top())
+                    .unwrap_or_else(|| panic!("{label} navigation must be visible"))
+            };
+            let row = top("Library");
+            for label in ["Devices", "Assistant", "Settings"] {
+                // Rows are 38 px apart; glyph metrics shift text by about a pixel.
+                assert!(
+                    (top(label) - row).abs() < 8.0,
+                    "{label} wrapped to another row"
                 );
             }
         }
@@ -951,7 +1020,12 @@ mod tests {
             crate::theme::install_fonts(&ctx);
             for dark in [false, true] {
                 crate::theme::apply(&ctx, dark);
-                for page in [Page::Library, Page::Devices, Page::Settings] {
+                for page in [
+                    Page::Library,
+                    Page::Devices,
+                    Page::Assistant,
+                    Page::Settings,
+                ] {
                     let mut app = KitlaneApp {
                         page,
                         dark,
@@ -1076,6 +1150,9 @@ mod tests {
         press(&mut app, Some(egui::Key::Tab));
         press(&mut app, Some(egui::Key::Enter));
         assert!(app.page == Page::Devices);
+        press(&mut app, Some(egui::Key::Tab));
+        press(&mut app, Some(egui::Key::Enter));
+        assert!(app.page == Page::Assistant);
         press(&mut app, Some(egui::Key::Tab));
         press(&mut app, Some(egui::Key::Enter));
         assert!(app.page == Page::Settings);

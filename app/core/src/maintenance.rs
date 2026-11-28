@@ -1,5 +1,8 @@
 //! Small, separately locked maintenance policy and write-ahead job ledger.
-use crate::model::DeviceInfo;
+use crate::{
+    catalog::{InstallTarget, PackageManager},
+    model::DeviceInfo,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -32,8 +35,80 @@ pub struct ProgramPolicy {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MaintenanceAction {
     CheckPrograms,
-    UpdateProgram { app_id: String, winget_id: String },
+    UpdateProgram {
+        app_id: String,
+        winget_id: String,
+    },
     CheckKitlane,
+    /// Written only by the local UI after an explicit Install confirmation.
+    InstallProgram {
+        display_name: String,
+        install: InstallJob,
+    },
+}
+
+/// Exact package the user reviewed in the local confirmation dialog.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallJob {
+    /// Canonical catalog product that verification must observe afterwards.
+    pub product_id: String,
+    pub manager: PackageManager,
+    pub package_id: String,
+    /// Version shown in the confirmation dialog; installs refuse a different one.
+    pub version: String,
+    /// Fingerprint of the reviewed version, publisher, license, agreements and installer type.
+    pub terms: String,
+    /// Catalog source link shown in the confirmation dialog.
+    pub source_url: String,
+    /// Present only when the user ticked the per-package agreement checkbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreements_accepted: Option<AgreementAcceptance>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgreementAcceptance {
+    pub package_id: String,
+    pub version: String,
+    pub accepted_at: u64,
+}
+
+/// Versions become discrete arguments (`--version`); reject option-like text.
+pub fn valid_package_version(version: &str) -> bool {
+    (1..=128).contains(&version.len())
+        && !version.starts_with(['-', '.'])
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+,~:".contains(&b))
+}
+
+impl InstallJob {
+    pub fn validate(&self) -> Result<(), String> {
+        let valid = text(&self.product_id, 256)
+            && InstallTarget::valid_id(&self.package_id)
+            && valid_package_version(&self.version)
+            && self.terms.len() == 16
+            && self.terms.bytes().all(|b| b.is_ascii_hexdigit())
+            && text(&self.source_url, 2048)
+            && self.source_url.starts_with("https://")
+            && self.agreements_accepted.as_ref().is_none_or(|accepted| {
+                accepted.package_id == self.package_id
+                    && accepted.version == self.version
+                    && accepted.accepted_at > 0
+            });
+        if valid {
+            Ok(())
+        } else {
+            Err("Invalid install request".into())
+        }
+    }
+
+    pub fn accepts_agreements(&self) -> bool {
+        self.agreements_accepted.as_ref().is_some_and(|accepted| {
+            accepted.package_id == self.package_id && accepted.version == self.version
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,6 +126,8 @@ pub enum JobKind {
     ProgramUpdate,
     KitlaneCheck,
     KitlaneUpdate,
+    /// Explicit local install of one reviewed catalog package. Never automatic.
+    ProgramInstall,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +168,18 @@ pub struct MaintenanceJob {
     pub updated_at: u64,
     pub pid: Option<u32>,
     pub automatic: bool,
+    /// Only for `ProgramInstall`. Omitted when absent so older files stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<InstallJob>,
+}
+
+impl MaintenanceJob {
+    /// Product identity used for de-duplication and the indeterminate-review guard.
+    pub fn install_product(&self) -> Option<(&str, &str)> {
+        self.install
+            .as_ref()
+            .map(|install| (install.product_id.as_str(), install.package_id.as_str()))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -171,10 +260,22 @@ impl MaintenanceState {
             if !uuid(&r.id) || !ids.insert(&r.id) {
                 return Err("Invalid request ID".into());
             }
-            if let MaintenanceAction::UpdateProgram { app_id, winget_id } = &r.action
-                && !identity(app_id, winget_id)
-            {
-                return Err("Invalid requested program identity".into());
+            match &r.action {
+                MaintenanceAction::UpdateProgram { app_id, winget_id }
+                    if !identity(app_id, winget_id) =>
+                {
+                    return Err("Invalid requested program identity".into());
+                }
+                MaintenanceAction::InstallProgram {
+                    display_name,
+                    install,
+                } => {
+                    if !text(display_name, 512) {
+                        return Err("Invalid requested install name".into());
+                    }
+                    install.validate()?;
+                }
+                _ => {}
             }
         }
         ids.clear();
@@ -190,21 +291,32 @@ impl MaintenanceState {
                 return Err("Invalid job metadata".into());
             }
             match j.kind {
-                JobKind::ProgramCheck | JobKind::ProgramUpdate
-                    if !j
-                        .app_id
-                        .as_deref()
-                        .zip(j.winget_id.as_deref())
-                        .is_some_and(|(a, w)| identity(a, w)) =>
-                {
-                    return Err("Invalid job identity".into());
+                JobKind::ProgramCheck | JobKind::ProgramUpdate => {
+                    if j.install.is_some()
+                        || !j
+                            .app_id
+                            .as_deref()
+                            .zip(j.winget_id.as_deref())
+                            .is_some_and(|(a, w)| identity(a, w))
+                    {
+                        return Err("Invalid job identity".into());
+                    }
                 }
-                JobKind::KitlaneCheck | JobKind::KitlaneUpdate
-                    if j.app_id.is_some() || j.winget_id.is_some() =>
-                {
-                    return Err("Invalid Kitlane job identity".into());
+                JobKind::KitlaneCheck | JobKind::KitlaneUpdate => {
+                    if j.app_id.is_some() || j.winget_id.is_some() || j.install.is_some() {
+                        return Err("Invalid Kitlane job identity".into());
+                    }
                 }
-                _ => {}
+                JobKind::ProgramInstall => {
+                    // Installs are explicit only: never automatic, always a reviewed payload.
+                    let Some(install) = &j.install else {
+                        return Err("Install job is missing its reviewed package".into());
+                    };
+                    if j.automatic || j.app_id.is_some() || j.winget_id.is_some() {
+                        return Err("Invalid install job identity".into());
+                    }
+                    install.validate()?;
+                }
             }
         }
         if self
@@ -231,6 +343,23 @@ impl MaintenanceState {
         });
         Ok(id)
     }
+    /// Newest-first activity rows: every job awaiting review plus the latest `limit`
+    /// others, so interrupted work stays reviewable however much later work exists.
+    pub fn activity_jobs(&self, limit: usize) -> Vec<MaintenanceJob> {
+        let mut others = 0;
+        self.jobs
+            .iter()
+            .rev()
+            .filter(|job| {
+                job.status == JobStatus::Indeterminate || {
+                    others += 1;
+                    others <= limit
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
     pub fn add_job(&mut self, job: MaintenanceJob) -> Result<(), String> {
         while self.jobs.len() >= MAX_JOBS {
             let Some(index) = self
@@ -442,6 +571,178 @@ mod tests {
         });
         assert!(s.validate().is_err());
     }
+    fn install_job() -> InstallJob {
+        InstallJob {
+            product_id: "vlc".into(),
+            manager: PackageManager::Winget,
+            package_id: "VideoLAN.VLC".into(),
+            version: "3.0.24".into(),
+            terms: "0123456789abcdef".into(),
+            source_url: "https://winget.run/pkg/VideoLAN/VLC".into(),
+            agreements_accepted: None,
+        }
+    }
+
+    fn job(kind: JobKind) -> MaintenanceJob {
+        MaintenanceJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind,
+            status: JobStatus::Queued,
+            app_id: None,
+            winget_id: None,
+            display_name: "VLC media player".into(),
+            old_version: None,
+            new_version: None,
+            provenance: "Explicit local install".into(),
+            outcome: "Queued".into(),
+            created_at: 1,
+            updated_at: 1,
+            pid: None,
+            automatic: false,
+            install: Some(install_job()),
+        }
+    }
+
+    #[test]
+    fn pre_install_ledger_files_load_and_rewrite_without_new_fields() {
+        // Literal 0.2.0 maintenance.json shape: no install payloads anywhere.
+        let old = r#"{"schema":1,"device":null,"programs":[{"app_id":"code","winget_id":"Microsoft.VisualStudioCode","display_name":"Code","enabled":true}],"kitlane_auto_update":false,"requests":[{"id":"6f9d4b8e-7c1a-4b2e-9a51-3f0c2d7e8a14","action":{"update_program":{"app_id":"code","winget_id":"Microsoft.VisualStudioCode"}},"created_at":5}],"jobs":[{"id":"0b7f8e2a-3c4d-4e5f-8a9b-1c2d3e4f5a6b","kind":"program_update","status":"indeterminate","app_id":"code","winget_id":"Microsoft.VisualStudioCode","display_name":"Code","old_version":"1.0","new_version":"1.1","provenance":"Exact WinGet ID","outcome":"Interrupted","created_at":1,"updated_at":2,"pid":7,"automatic":true}],"next_check_at":0,"agent_status":"Ready","accepted_alternatives":{}}"#;
+        let state: MaintenanceState = serde_json::from_str(old).unwrap();
+        state.validate().unwrap();
+        assert!(state.jobs[0].install.is_none());
+        assert_eq!(serde_json::to_string(&state).unwrap(), old);
+        let f = Fixture::new();
+        fs::create_dir_all(&f.0).unwrap();
+        fs::write(f.0.join("maintenance.json"), old).unwrap();
+        f.store().mutate(|_| Ok(())).unwrap();
+        assert_eq!(
+            fs::read_to_string(f.0.join("maintenance.json")).unwrap(),
+            old
+        );
+    }
+
+    #[test]
+    fn install_jobs_round_trip_with_recorded_consent() {
+        let f = Fixture::new();
+        let mut install = install_job();
+        install.agreements_accepted = Some(AgreementAcceptance {
+            package_id: install.package_id.clone(),
+            version: install.version.clone(),
+            accepted_at: 1_700_000_000,
+        });
+        assert!(install.accepts_agreements());
+        let mut record = job(JobKind::ProgramInstall);
+        record.install = Some(install.clone());
+        f.store()
+            .mutate(|s| {
+                s.enqueue(MaintenanceAction::InstallProgram {
+                    display_name: "VLC media player".into(),
+                    install: install.clone(),
+                })?;
+                s.add_job(record.clone())
+            })
+            .unwrap();
+        let loaded = f.store().load().unwrap();
+        assert_eq!(loaded.jobs[0].install.as_ref(), Some(&install));
+        assert_eq!(
+            loaded.jobs[0].install_product(),
+            Some(("vlc", "VideoLAN.VLC"))
+        );
+        assert!(matches!(
+            &loaded.requests[0].action,
+            MaintenanceAction::InstallProgram { install: requested, .. } if *requested == install
+        ));
+        // Unknown fields in the new payload are still rejected.
+        let bytes = fs::read_to_string(f.0.join("maintenance.json")).unwrap();
+        fs::write(
+            f.0.join("maintenance.json"),
+            bytes.replacen("\"terms\"", "\"extra\":1,\"terms\"", 1),
+        )
+        .unwrap();
+        assert!(f.store().load().is_err());
+    }
+
+    #[test]
+    fn interrupted_jobs_stay_in_activity_however_much_later_work_exists() {
+        let mut s = MaintenanceState::default();
+        let mut interrupted = job(JobKind::ProgramInstall);
+        interrupted.status = JobStatus::Indeterminate;
+        s.jobs.push(interrupted.clone());
+        for _ in 0..20 {
+            let mut check = job(JobKind::KitlaneCheck);
+            check.install = None;
+            check.status = JobStatus::Current;
+            s.jobs.push(check);
+        }
+        let rows = s.activity_jobs(12);
+        assert_eq!(rows.len(), 13);
+        assert_eq!(rows.last().map(|j| &j.id), Some(&interrupted.id));
+        assert_eq!(rows[0].id, s.jobs[20].id, "newest first");
+        assert_eq!(MaintenanceState::default().activity_jobs(12).len(), 0);
+    }
+
+    #[test]
+    fn install_job_validation_is_strict() {
+        let valid = || {
+            let mut s = MaintenanceState::default();
+            s.jobs.push(job(JobKind::ProgramInstall));
+            s
+        };
+        valid().validate().unwrap();
+        let cases: [fn(&mut MaintenanceJob); 9] = [
+            |j| j.automatic = true,
+            |j| j.install = None,
+            |j| j.winget_id = Some("VideoLAN.VLC".into()),
+            |j| j.install.as_mut().unwrap().package_id = "--force".into(),
+            |j| j.install.as_mut().unwrap().version = "-1".into(),
+            |j| j.install.as_mut().unwrap().terms = "xyz".into(),
+            |j| j.install.as_mut().unwrap().source_url = "http://insecure.test".into(),
+            |j| {
+                j.install.as_mut().unwrap().agreements_accepted = Some(AgreementAcceptance {
+                    package_id: "Other.Package".into(),
+                    version: "3.0.24".into(),
+                    accepted_at: 1,
+                })
+            },
+            |j| {
+                j.install.as_mut().unwrap().agreements_accepted = Some(AgreementAcceptance {
+                    package_id: "VideoLAN.VLC".into(),
+                    version: "3.0.24".into(),
+                    accepted_at: 0,
+                })
+            },
+        ];
+        for (index, case) in cases.into_iter().enumerate() {
+            let mut s = valid();
+            case(&mut s.jobs[0]);
+            assert!(s.validate().is_err(), "case {index}");
+        }
+        // Other kinds never carry an install payload.
+        let mut s = MaintenanceState::default();
+        let mut check = job(JobKind::KitlaneCheck);
+        s.jobs.push(check.clone());
+        assert!(s.validate().is_err());
+        check.install = None;
+        s.jobs[0] = check;
+        s.validate().unwrap();
+        // Requests are validated too.
+        let mut s = MaintenanceState::default();
+        let mut install = install_job();
+        install.package_id = "a b".into();
+        s.enqueue(MaintenanceAction::InstallProgram {
+            display_name: "VLC".into(),
+            install,
+        })
+        .unwrap();
+        assert!(s.validate().is_err());
+        // Homebrew tokens without a dot are valid install identities.
+        let mut s = valid();
+        let payload = s.jobs[0].install.as_mut().unwrap();
+        payload.manager = PackageManager::Homebrew;
+        payload.package_id = "vlc".into();
+        s.validate().unwrap();
+    }
+
     #[test]
     fn concurrent_mutations_do_not_lose_writes() {
         let f = Fixture::new();

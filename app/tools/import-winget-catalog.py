@@ -1,4 +1,4 @@
-"""Build Kitlane's offline product-code index from Microsoft's source2.msix.
+"""Build Kitlane's offline product-code and package-family index from Microsoft's source2.msix.
 
 Python 3.11+, stdlib only. No installers, network requests, or registry access.
 """
@@ -16,6 +16,10 @@ import zipfile
 SOURCE = "https://cdn.winget.microsoft.com/cache/source2.msix"
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
 MAX_OUTPUT_BYTES = 32 * 1024 * 1024
+# Index schemas whose packages/productcodes2/norm_*2/pfns2 tables were inspected.
+SUPPORTED_SCHEMAS = {("2", "0"), ("2", "1")}
+# MSIX package family name: <name>_<13-character publisher hash>, lowercased.
+PFN = re.compile(r"[a-z0-9][a-z0-9.-]{2,49}_[a-z0-9]{13}")
 
 
 def metadata_key(value):
@@ -32,7 +36,7 @@ def valid_text(value, limit):
 
 def build_index(connection, source_hash, generated_on):
     metadata = dict(connection.execute("SELECT name, value FROM metadata"))
-    if (metadata.get("majorVersion"), metadata.get("minorVersion")) != ("2", "0"):
+    if (metadata.get("majorVersion"), metadata.get("minorVersion")) not in SUPPORTED_SCHEMAS:
         raise ValueError("Unsupported WinGet index schema")
     updated = datetime.fromtimestamp(int(metadata["lastwritetime"]), timezone.utc).date()
     generated = date.fromisoformat(generated_on)
@@ -60,6 +64,15 @@ def build_index(connection, source_hash, generated_on):
     # Windows registry key comparison is case insensitive. Ambiguous codes never match.
     unique = {code: next(iter(ids)) for code, ids in owners.items()
               if len(ids) == 1 and next(iter(ids)) in packages}
+    # Package family names compare case-insensitively. Shared families never match.
+    family_owners = defaultdict(set)
+    for count, (family, rowid) in enumerate(connection.execute("SELECT pfn, package FROM pfns2")):
+        if count >= 100_000:
+            raise ValueError("Package family count limit exceeded")
+        if valid_text(family, 256) and family.isascii() and PFN.fullmatch(family.lower()):
+            family_owners[family.lower()].add(rowid)
+    families = {family: next(iter(ids)) for family, ids in family_owners.items()
+                if len(ids) == 1 and next(iter(ids)) in packages}
     names, publishers = defaultdict(set), defaultdict(set)
     for table, column, target in [('norm_names2', 'norm_name', names),
                                   ('norm_publishers2', 'norm_publisher', publishers)]:
@@ -87,7 +100,7 @@ def build_index(connection, source_hash, generated_on):
     if not unique:
         raise ValueError("No unambiguous product codes")
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "source_url": SOURCE,
         "source_sha256": source_hash,
         "source_updated_on": str(updated),
@@ -95,6 +108,7 @@ def build_index(connection, source_hash, generated_on):
         "packages": [packages[key] for key in used],
         "codes": [(code, positions[key]) for code, key in sorted(unique.items())],
         "pairs": [(name, publisher, positions[key]) for (name, publisher), key in sorted(pairs.items())],
+        "families": [(family, positions[key]) for family, key in sorted(families.items())],
     }
 
 
@@ -116,7 +130,7 @@ def generate(source, output, generated_on):
         finally:
             connection.close()
     # Stable ordering makes refreshes reviewable. Replace only after complete validation.
-    arrays = {key: index.pop(key) for key in ("packages", "codes", "pairs")}
+    arrays = {key: index.pop(key) for key in ("packages", "codes", "pairs", "families")}
     parts = [json.dumps(index, indent=2, ensure_ascii=False)[:-2]]
     for key, rows in arrays.items():
         parts.append(f',\n  "{key}": [\n')
@@ -135,7 +149,8 @@ def generate(source, output, generated_on):
         finally:
             temporary.unlink(missing_ok=True)
     print(f"{len(arrays['packages'])} packages; {len(arrays['codes'])} exact codes; "
-          f"{len(arrays['pairs'])} metadata pairs; {len(payload)} bytes; source SHA-256 {source_hash}")
+          f"{len(arrays['pairs'])} metadata pairs; {len(arrays['families'])} package families; "
+          f"{len(payload)} bytes; source SHA-256 {source_hash}")
 
 
 if __name__ == "__main__":

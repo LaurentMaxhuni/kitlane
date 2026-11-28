@@ -1,8 +1,9 @@
 //! Independent per-user update coordinator. No redb connection or UI lifetime dependency.
 use crate::self_update::{self, CheckResult, StagedUpdate};
 use kitlane_core::{
+    installs::{self, InstallOutcome, RunningInstall},
     maintenance::{
-        self, JobKind, JobStatus, MaintenanceAction, MaintenanceJob, MaintenanceState,
+        self, InstallJob, JobKind, JobStatus, MaintenanceAction, MaintenanceJob, MaintenanceState,
         MaintenanceStore, ProgramPolicy,
     },
     model::DeviceInfo,
@@ -187,10 +188,47 @@ fn make_job(kind: JobKind, policy: Option<&ProgramPolicy>, automatic: bool) -> M
         updated_at: maintenance::now(),
         pid: None,
         automatic,
+        install: None,
     }
+}
+/// Install jobs come only from an explicit local confirmation; never automatic.
+fn make_install_job(display_name: &str, install: InstallJob) -> MaintenanceJob {
+    MaintenanceJob {
+        id: kitlane_core::new_device_id(),
+        kind: JobKind::ProgramInstall,
+        status: JobStatus::Queued,
+        app_id: None,
+        winget_id: None,
+        display_name: clean(display_name, 512),
+        old_version: None,
+        new_version: Some(install.version.clone()),
+        provenance: format!(
+            "Explicit install confirmed on this computer; exact {} package {} from the catalog{}",
+            install.manager.label(),
+            install.package_id,
+            if install.accepts_agreements() {
+                "; package agreements accepted by the user"
+            } else {
+                ""
+            }
+        ),
+        outcome: "Queued".into(),
+        created_at: maintenance::now(),
+        updated_at: maintenance::now(),
+        pid: None,
+        automatic: false,
+        install: Some(install),
+    }
+}
+fn same_target(a: &MaintenanceJob, b: &MaintenanceJob) -> bool {
+    a.kind == b.kind
+        && a.app_id == b.app_id
+        && a.winget_id == b.winget_id
+        && a.install_product() == b.install_product()
 }
 fn permitted(s: &MaintenanceState, j: &MaintenanceJob) -> bool {
     match j.kind {
+        JobKind::ProgramInstall => !j.automatic && j.install.is_some(),
         JobKind::ProgramUpdate => s.programs.iter().any(|p| {
             p.enabled
                 && j.app_id.as_deref() == Some(p.app_id.as_str())
@@ -212,23 +250,19 @@ fn permitted(s: &MaintenanceState, j: &MaintenanceJob) -> bool {
     }
 }
 fn add_unique(s: &mut MaintenanceState, job: MaintenanceJob) -> Result<(), String> {
-    if !s.jobs.iter().any(|j| {
-        j.status.active()
-            && j.kind == job.kind
-            && j.app_id == job.app_id
-            && j.winget_id == job.winget_id
-    }) {
+    if !s
+        .jobs
+        .iter()
+        .any(|j| j.status.active() && same_target(j, &job))
+    {
         s.add_job(job)?;
     }
     Ok(())
 }
 fn uncertain(s: &MaintenanceState, j: &MaintenanceJob) -> bool {
-    s.jobs.iter().any(|prior| {
-        prior.status == JobStatus::Indeterminate
-            && prior.kind == j.kind
-            && prior.app_id == j.app_id
-            && prior.winget_id == j.winget_id
-    })
+    s.jobs
+        .iter()
+        .any(|prior| prior.status == JobStatus::Indeterminate && same_target(prior, j))
 }
 fn schedule(s: &mut MaintenanceState) -> Result<(), String> {
     while let Some(request) = s.requests.first().cloned() {
@@ -255,6 +289,10 @@ fn schedule(s: &mut MaintenanceState) -> Result<(), String> {
             MaintenanceAction::CheckKitlane => {
                 add_unique(s, make_job(JobKind::KitlaneCheck, None, false))?
             }
+            MaintenanceAction::InstallProgram {
+                display_name,
+                install,
+            } => add_unique(s, make_install_job(&display_name, install))?,
         }
         s.requests.remove(0);
     }
@@ -383,12 +421,69 @@ fn program_finished(
         Ok(())
     })
 }
+fn install_finished(
+    store: &MaintenanceStore,
+    id: &str,
+    result: InstallOutcome,
+) -> Result<(), String> {
+    store.mutate(|s| {
+        let j = s
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id)
+            .ok_or("Maintenance job disappeared")?;
+        match result {
+            InstallOutcome::Installed {
+                display_name,
+                version,
+                ..
+            } => {
+                j.status = JobStatus::Succeeded;
+                if let Some(version) = version {
+                    j.new_version = Some(clean(version, 256));
+                }
+                j.outcome = clean(
+                    format!("Installed and verified: {display_name} now appears in inventory as the same catalog product"),
+                    2048,
+                );
+            }
+            InstallOutcome::AlreadyInstalled { display_name } => {
+                j.status = JobStatus::Current;
+                j.outcome = clean(
+                    format!("Already installed as {display_name}; no installer ran"),
+                    2048,
+                );
+            }
+            InstallOutcome::NeedsUserAction { reason, detail } => {
+                // Once an installer process existed, completion is uncertain: review first.
+                j.status = if j.pid.is_some() {
+                    JobStatus::Indeterminate
+                } else {
+                    JobStatus::Failed
+                };
+                j.outcome = clean(format!("{reason:?}: {detail}"), 2048);
+            }
+            InstallOutcome::Unsupported => {
+                j.status = JobStatus::Unsupported;
+                j.outcome = "Installs are unsupported on this platform".into();
+            }
+        }
+        j.updated_at = maintenance::now();
+        Ok(())
+    })
+}
+enum Installer {
+    Update(Box<RunningProgramUpdate>),
+    Install(RunningInstall),
+}
 enum WorkerResult {
     ProgramChecked(ProgramUpdateOutcome),
     ProgramStarted(Result<RunningProgramUpdate, ProgramUpdateOutcome>),
     ProgramPolled(RunningProgramUpdate, Option<ProgramUpdateOutcome>),
     KitlaneChecked(Result<CheckResult, String>),
     KitlaneStaged(Result<StagedUpdate, String>),
+    InstallStarted(Result<RunningInstall, InstallOutcome>),
+    InstallPolled(RunningInstall, Option<InstallOutcome>),
 }
 struct Worker {
     id: String,
@@ -422,6 +517,16 @@ fn launch_worker(dir: PathBuf, job: MaintenanceJob, device: Option<DeviceInfo>) 
                     )),
                 }
             }
+            JobKind::ProgramInstall => {
+                WorkerResult::InstallStarted(match device.zip(job.install.as_ref()) {
+                    Some((device, install)) => installs::start_install(device, install),
+                    None => Err(InstallOutcome::NeedsUserAction {
+                        reason: program_updates::ProgramUpdateReason::InvalidRequest,
+                        detail: "Validated device identity and reviewed package are required"
+                            .into(),
+                    }),
+                })
+            }
             JobKind::KitlaneCheck => WorkerResult::KitlaneChecked(self_update::check(&dir)),
             JobKind::KitlaneUpdate => WorkerResult::KitlaneStaged(match self_update::check(&dir) {
                 Ok(CheckResult::Available(update)) => self_update::stage(&update, &dir),
@@ -442,7 +547,10 @@ fn reconcile(store: &MaintenanceStore) -> Result<(), String> {
         .filter(|j| j.status == JobStatus::Running)
         .cloned()
         .collect();
-    let observed = if interrupted.iter().any(|j| j.kind == JobKind::ProgramUpdate) {
+    let observed = if interrupted
+        .iter()
+        .any(|j| matches!(j.kind, JobKind::ProgramUpdate | JobKind::ProgramInstall))
+    {
         state
             .device
             .clone()
@@ -455,11 +563,32 @@ fn reconcile(store: &MaintenanceStore) -> Result<(), String> {
             let Some(j)=s.jobs.iter_mut().find(|j|j.id==old.id)else{continue};
             if matches!(j.kind,JobKind::ProgramCheck|JobKind::KitlaneCheck) {j.status=JobStatus::Queued;j.outcome="Restarted interrupted read-only check".into();}
             else if j.kind==JobKind::KitlaneUpdate && j.new_version.as_deref()==Some(env!("CARGO_PKG_VERSION")) {j.status=JobStatus::Succeeded;j.outcome="Installed Kitlane version matches the signed update target after restart".into();}
+            else if j.kind==JobKind::ProgramInstall {j.status=JobStatus::Indeterminate;j.outcome=clean(install_interruption(observed.as_ref(),j),2048);}
             else {j.status=JobStatus::Indeterminate;j.outcome=clean(if let Some(app)=observed.as_ref().and_then(|snapshot|snapshot.apps.iter().find(|a|Some(&a.id)==j.app_id.as_ref())) {format!("Interrupted update; observed version {}. Review installer state before requesting another update.",app.version.as_deref().unwrap_or("unknown"))} else {"Interrupted update; completion is unknown. Review installer state before requesting another update.".into()},2048);}
             j.updated_at=maintenance::now();
         }
         Ok(())
     })
+}
+/// Observation aids manual review only; an interrupted install is never replayed.
+fn install_interruption(
+    observed: Option<&kitlane_core::model::InventorySnapshot>,
+    j: &MaintenanceJob,
+) -> String {
+    let product = j.install.as_ref().map(|i| i.product_id.as_str());
+    let seen = observed.zip(product).and_then(|(snapshot, product)| {
+        let catalog = kitlane_core::catalog::Catalog::bundled().ok()?;
+        snapshot.apps.iter().find(|app| {
+            matches!(catalog.match_app(app), kitlane_core::catalog::MatchOutcome::Matched(p) if p.id == product)
+        })
+    });
+    match seen {
+        Some(app) => format!(
+            "Interrupted install; {} now appears in inventory but completion was not verified. Review it before installing again.",
+            app.name
+        ),
+        None => "Interrupted install; completion is unknown. Check for a running installer before installing again.".into(),
+    }
 }
 pub fn run() -> Result<(), String> {
     let dir = state_dir()?;
@@ -472,7 +601,7 @@ pub fn run() -> Result<(), String> {
     let store = MaintenanceStore::new(dir.clone());
     reconcile(&store)?;
     let mut worker: Option<Worker> = None;
-    let mut installer: Option<(String, RunningProgramUpdate)> = None;
+    let mut installer: Option<(String, Installer)> = None;
     let mut staged: Option<(String, StagedUpdate)> = None;
     let mut previous_enabled = None;
     loop {
@@ -507,7 +636,7 @@ pub fn run() -> Result<(), String> {
                                 }
                                 Ok(())
                             })?;
-                            installer = Some((id, running));
+                            installer = Some((id, Installer::Update(Box::new(running))));
                         }
                         WorkerResult::ProgramStarted(Err(outcome)) => {
                             program_finished(&store, &id, outcome)?
@@ -516,7 +645,24 @@ pub fn run() -> Result<(), String> {
                             program_finished(&store, &id, outcome)?;
                         }
                         WorkerResult::ProgramPolled(running, None) => {
-                            installer = Some((id, running));
+                            installer = Some((id, Installer::Update(Box::new(running))));
+                        }
+                        WorkerResult::InstallStarted(Ok(running)) => {
+                            store.mutate(|s| {
+                                if let Some(j) = s.jobs.iter_mut().find(|j| j.id == id) {
+                                    j.pid = Some(running.pid());
+                                    j.outcome = "Installer running; Kitlane never stops it".into();
+                                }
+                                Ok(())
+                            })?;
+                            installer = Some((id, Installer::Install(running)));
+                        }
+                        WorkerResult::InstallStarted(Err(outcome))
+                        | WorkerResult::InstallPolled(_, Some(outcome)) => {
+                            install_finished(&store, &id, outcome)?
+                        }
+                        WorkerResult::InstallPolled(running, None) => {
+                            installer = Some((id, Installer::Install(running)));
                         }
                         WorkerResult::KitlaneChecked(result) => store.mutate(|s| {
                             let j = s
@@ -580,13 +726,22 @@ pub fn run() -> Result<(), String> {
             }
         }
         if worker.is_none()
-            && let Some((id, mut running)) = installer.take()
+            && let Some((id, running)) = installer.take()
         {
             // Exit verification can scan inventory; keep it off the coordinator loop too.
             let (sender, receiver) = mpsc::channel();
             thread::spawn(move || {
-                let outcome = running.poll();
-                let _ = sender.send(WorkerResult::ProgramPolled(running, outcome));
+                let result = match running {
+                    Installer::Update(mut running) => {
+                        let outcome = running.poll();
+                        WorkerResult::ProgramPolled(*running, outcome)
+                    }
+                    Installer::Install(mut running) => {
+                        let outcome = running.poll();
+                        WorkerResult::InstallPolled(running, outcome)
+                    }
+                };
+                let _ = sender.send(result);
             });
             worker = Some(Worker { id, receiver });
         }
@@ -651,7 +806,7 @@ pub fn run() -> Result<(), String> {
             let next=store.mutate(|s|{
                 schedule(s)?;
                 let Some(index)=s.jobs.iter().position(|j|matches!(j.status,JobStatus::Queued|JobStatus::Deferred))else{return Ok(None)};
-                if !permitted(s,&s.jobs[index]) || (matches!(s.jobs[index].kind,JobKind::ProgramUpdate|JobKind::KitlaneUpdate) && uncertain(s,&s.jobs[index])) {let j=&mut s.jobs[index];j.status=JobStatus::Cancelled;j.updated_at=maintenance::now();j.outcome="Policy disabled, identity changed, or interrupted installer requires manual review".into();return Ok(None);}
+                if !permitted(s,&s.jobs[index]) || (matches!(s.jobs[index].kind,JobKind::ProgramUpdate|JobKind::KitlaneUpdate|JobKind::ProgramInstall) && uncertain(s,&s.jobs[index])) {let j=&mut s.jobs[index];j.status=JobStatus::Cancelled;j.updated_at=maintenance::now();j.outcome="Policy disabled, identity changed, or interrupted installer requires manual review".into();return Ok(None);}
                 let j=&mut s.jobs[index];j.status=JobStatus::Running;j.updated_at=maintenance::now();j.outcome="Worker started; intent saved before external operation".into();
                 Ok(Some((j.clone(),s.device.clone())))
             })?;
@@ -804,6 +959,114 @@ mod tests {
             .canonicalize()
             .unwrap();
         assert!(directory.canonicalize().unwrap().starts_with(expected));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn install(product: &str) -> InstallJob {
+        InstallJob {
+            product_id: product.into(),
+            manager: kitlane_core::catalog::PackageManager::Winget,
+            package_id: "VideoLAN.VLC".into(),
+            version: "3.0.24".into(),
+            terms: "0123456789abcdef".into(),
+            source_url: "https://winget.run/pkg/VideoLAN/VLC".into(),
+            agreements_accepted: None,
+        }
+    }
+
+    #[test]
+    fn installs_are_created_only_from_explicit_requests_and_never_automatic() {
+        let mut s = MaintenanceState::default();
+        s.programs.push(policy());
+        s.kitlane_auto_update = true;
+        schedule(&mut s).unwrap();
+        assert!(!s.jobs.iter().any(|j| j.kind == JobKind::ProgramInstall));
+        for _ in 0..2 {
+            s.enqueue(MaintenanceAction::InstallProgram {
+                display_name: "VLC media player".into(),
+                install: install("vlc"),
+            })
+            .unwrap();
+            schedule(&mut s).unwrap();
+        }
+        let installs: Vec<_> = s
+            .jobs
+            .iter()
+            .filter(|j| j.kind == JobKind::ProgramInstall)
+            .collect();
+        assert_eq!(installs.len(), 1, "active install requests de-duplicate");
+        assert!(!installs[0].automatic);
+        assert!(permitted(&s, installs[0]));
+        s.validate().unwrap();
+        let mut automatic = installs[0].clone();
+        automatic.automatic = true;
+        assert!(!permitted(&s, &automatic));
+    }
+
+    #[test]
+    fn interrupted_install_blocks_only_the_same_product_until_reviewed() {
+        let mut s = MaintenanceState::default();
+        let mut old = make_install_job("VLC", install("vlc"));
+        old.status = JobStatus::Indeterminate;
+        s.jobs.push(old);
+        assert!(uncertain(&s, &make_install_job("VLC", install("vlc"))));
+        assert!(!uncertain(&s, &make_install_job("Other", install("other"))));
+        assert!(!uncertain(
+            &s,
+            &make_job(JobKind::ProgramUpdate, Some(&policy()), true)
+        ));
+    }
+
+    #[test]
+    fn install_outcomes_follow_indeterminate_rules() {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "maintenance-install-{}",
+                kitlane_core::new_device_id()
+            ));
+        let store = MaintenanceStore::new(directory.clone());
+        let mut launched = make_install_job("VLC", install("vlc"));
+        launched.status = JobStatus::Running;
+        launched.pid = Some(321); // Fixture only: no process is started.
+        let mut preflight = make_install_job("Other", install("other"));
+        preflight.status = JobStatus::Running;
+        let mut verified = make_install_job("Third", install("third"));
+        verified.status = JobStatus::Running;
+        verified.pid = Some(322);
+        let ids = [
+            launched.id.clone(),
+            preflight.id.clone(),
+            verified.id.clone(),
+        ];
+        store
+            .mutate(|s| {
+                s.jobs.extend([launched, preflight, verified]);
+                Ok(())
+            })
+            .unwrap();
+        let failed = || InstallOutcome::NeedsUserAction {
+            reason: program_updates::ProgramUpdateReason::VerificationFailed,
+            detail: "Fixture: exit 0 without inventory evidence".into(),
+        };
+        install_finished(&store, &ids[0], failed()).unwrap();
+        install_finished(&store, &ids[1], failed()).unwrap();
+        install_finished(
+            &store,
+            &ids[2],
+            InstallOutcome::Installed {
+                app_id: "new".into(),
+                display_name: "Third".into(),
+                version: Some("1.0".into()),
+            },
+        )
+        .unwrap();
+        let state = store.load().unwrap();
+        assert_eq!(state.jobs[0].status, JobStatus::Indeterminate);
+        assert_eq!(state.jobs[1].status, JobStatus::Failed);
+        assert_eq!(state.jobs[2].status, JobStatus::Succeeded);
+        assert_eq!(state.jobs[2].new_version.as_deref(), Some("1.0"));
+        assert!(uncertain(&state, &make_install_job("VLC", install("vlc"))));
         std::fs::remove_dir_all(directory).unwrap();
     }
 

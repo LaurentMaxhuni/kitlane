@@ -173,9 +173,17 @@ impl KitlaneApp {
 
     fn navigation(&mut self, ui: &mut egui::Ui, compact: bool) {
         let p = theme::palette(self.dark);
+        // Four items share one compact row without wrapping at the 480 px minimum.
+        if compact {
+            ui.spacing_mut().button_padding.x = 8.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
+        }
+        let compact_width =
+            ((ui.available_width() - ui.spacing().item_spacing.x * 3.0) / 4.0).clamp(80.0, 108.0);
         for (page, label, icon) in [
             (Page::Library, "Library", Icon::Library),
             (Page::Devices, "Devices", Icon::Devices),
+            (Page::Assistant, "Assistant", Icon::Assistant),
             (Page::Settings, "Settings", Icon::Settings),
         ] {
             let selected = self.page == page;
@@ -191,7 +199,7 @@ impl KitlaneApp {
             .stroke(Stroke::NONE)
             .corner_radius(8);
             let size = if compact {
-                Vec2::new(108.0, 38.0)
+                Vec2::new(compact_width, 38.0)
             } else {
                 Vec2::new(ui.available_width(), 44.0)
             };
@@ -310,6 +318,13 @@ impl KitlaneApp {
                             .animated(!self.settings.reduced_motion)
                             .id_salt("devices-page")
                             .show(ui, |ui| self.devices_view(ui))
+                            .inner
+                    }
+                    Page::Assistant => {
+                        egui::ScrollArea::vertical()
+                            .animated(!self.settings.reduced_motion)
+                            .id_salt("assistant-page")
+                            .show(ui, |ui| self.assistant_view(ui))
                             .inner
                     }
                     Page::Settings => {
@@ -708,6 +723,12 @@ impl KitlaneApp {
                                                                 .as_deref()
                                                                 .unwrap_or("Unknown origin")
                                                         ),
+                                                        InventorySource::WindowsMsix => format!(
+                                                            "Store / MSIX · {scope} · {}",
+                                                            app.publisher
+                                                                .as_deref()
+                                                                .unwrap_or("Publisher unknown")
+                                                        ),
                                                         InventorySource::Manual => format!(
                                                             "Manual · {scope} · {}",
                                                             app.publisher
@@ -924,5 +945,6 @@ impl KitlaneApp {
             }
         });
         self.automation_settings(ui);
+        self.claude_settings(ui);
     }
 }

@@ -3,7 +3,7 @@ import {bodyLimit} from 'hono/body-limit';
 import {createRemoteJWKSet} from 'jose';
 import type {Pool} from 'pg';
 import type {Config} from './config.js';
-import {ApiError,invalid,uuid,opaque,hash,unauthorized,device} from './contracts.js';
+import {ApiError,invalid,uuid,opaque,hash,unauthorized,device,inventorySources,requestedSources} from './contracts.js';
 import {verifyIdentity} from './auth.js';
 import {attempt,complete,exchange} from './handoff.js';
 import {session,refresh,revoke,type Session} from './sessions.js';
@@ -27,6 +27,8 @@ export function createApp(pool:Pool,config:Config,assets:{html:string;script:str
   app.get('/sign-in',c=>c.html(assets.html));
   app.get('/bridge.js',c=>{c.header('Content-Type','text/javascript; charset=utf-8');return c.body(assets.script);});
   app.get('/v2/config',c=>c.json({auth_url:config.authURL}));
+  // Public capability probe: desktop builds upload newer inventory sources only when listed.
+  app.get('/v2/inventory/sources',c=>c.json({sources:inventorySources}));
   app.use('/v2/*',bodyLimit({maxSize:4*1024*1024,onError:c=>c.json({error:'Request exceeds allowed size.'},413)}));
   const json=async(c:{req:{header:(name:string)=>string|undefined;json:()=>Promise<unknown>}})=>{
     if(c.req.header('content-type')?.split(';')[0]!=='application/json') throw invalid();
@@ -81,7 +83,7 @@ export function createApp(pool:Pool,config:Config,assets:{html:string;script:str
     return c.json({ok:true});
   });
   app.put('/v2/inventory',async c=>{const u=c.get('session');await limit(pool,`sync:${u.account_id}:${u.device_id}`,10);await save(pool,u,await json(c));return c.json({ok:true});});
-  app.get('/v2/inventory',async c=>c.json({peers:await peers(pool,c.get('session'))}));
+  app.get('/v2/inventory',async c=>c.json({peers:await peers(pool,c.get('session'),requestedSources(c.req.query('sources')))}));
   app.notFound(c=>c.json({error:'Not found.'},404));
   return app;
 }

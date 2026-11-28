@@ -1,4 +1,5 @@
-//! Opted-in, exact-ID WinGet upgrades. No installs, shell, or blanket upgrades.
+//! Opted-in, exact-ID WinGet upgrades. No shell or blanket upgrades. Explicit,
+//! user-confirmed installs live in `crate::installs` and reuse these provider helpers.
 // Non-Windows builds expose Unsupported; provider helpers remain for portable fixtures.
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -54,6 +55,12 @@ pub enum ProgramUpdateReason {
     TimedOut,
     VerificationFailed,
     ProviderFailed,
+    /// Install would pull in additional packages the user has not reviewed.
+    Dependencies,
+    /// Installer kind cannot be verified by inventory or needs a custom flow.
+    UnsupportedInstaller,
+    /// Package version or terms changed after the user reviewed them.
+    DetailsChanged,
 }
 
 fn action(reason: ProgramUpdateReason, detail: impl Into<String>) -> ProgramUpdateOutcome {
@@ -204,7 +211,7 @@ struct SourceExport {
     trust_level: Vec<String>,
 }
 
-fn validate_source_export(bytes: &[u8]) -> bool {
+pub(crate) fn validate_source_export(bytes: &[u8]) -> bool {
     if bytes.len() > 32 * 1024 {
         return false;
     }
@@ -313,7 +320,7 @@ fn upgrade_args(id: &str, target: &str, scope: &str) -> Vec<String> {
     .collect()
 }
 
-fn exit_reason(code: u32) -> ProgramUpdateReason {
+pub(crate) fn exit_reason(code: u32) -> ProgramUpdateReason {
     match code {
         0x8A150041 | 0x8A150042 | 0x8A150046 => ProgramUpdateReason::Agreements,
         0x8A150019 | 0x800702E4 | 740 | 5 | 0x80070005 => ProgramUpdateReason::Elevation,
@@ -378,7 +385,7 @@ fn verify_versions(
     }
 }
 
-fn inventory_warnings_allow_update(warnings: &[String]) -> bool {
+pub(crate) fn inventory_warnings_allow_update(warnings: &[String]) -> bool {
     warnings.iter().all(|warning| warning == "Coverage: current-user and machine uninstall registry only. MSIX/Store apps, portable apps, other users, and unregistered apps are not scanned; registry entries may be stale."
         || ["HKCU 64-bit uninstall root is absent.", "HKCU 32-bit uninstall root is absent.", "HKLM 64-bit uninstall root is absent.", "HKLM 32-bit uninstall root is absent."].contains(&warning.as_str()))
 }
@@ -443,8 +450,39 @@ fn select_associated(
     Ok(app.clone())
 }
 
+pub(crate) const MAX_OUTPUT: usize = 256 * 1024;
+
+// Drain continuously so a noisy child cannot block; retain at most MAX_OUTPUT.
+// A detached drain thread may survive inherited pipes; poll never waits on it.
+pub(crate) fn drain(
+    mut reader: impl std::io::Read + Send + 'static,
+) -> std::sync::mpsc::Receiver<Result<Vec<u8>, ()>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 8192];
+        let mut exceeded = false;
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => {
+                    let remaining = MAX_OUTPUT.saturating_sub(bytes.len());
+                    bytes.extend_from_slice(&chunk[..count.min(remaining)]);
+                    exceeded |= count > remaining;
+                }
+                Err(_) => {
+                    let _ = sender.send(Err(()));
+                    return;
+                }
+            }
+        }
+        let _ = sender.send(if exceeded { Err(()) } else { Ok(bytes) });
+    });
+    receiver
+}
+
 #[cfg(windows)]
-mod windows {
+pub(crate) mod windows {
     use super::*;
     use crate::{
         inventory,
@@ -452,11 +490,10 @@ mod windows {
     };
     use std::{
         fs,
-        io::Read,
         os::windows::{fs::MetadataExt, process::CommandExt},
         path::{Path, PathBuf},
         process::{Child, Command, Stdio},
-        sync::mpsc::{self, Receiver},
+        sync::mpsc::Receiver,
         thread,
         time::{Duration, Instant},
     };
@@ -465,7 +502,6 @@ mod windows {
         enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY},
     };
 
-    const MAX_OUTPUT: usize = 256 * 1024;
     const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
     const REPARSE_POINT: u32 = 0x400;
 
@@ -490,7 +526,7 @@ mod windows {
         select_installed(&snapshot, request)
     }
 
-    fn regular_path(path: &Path, directory: bool) -> bool {
+    pub(crate) fn regular_path(path: &Path, directory: bool) -> bool {
         fs::symlink_metadata(path).is_ok_and(|metadata| {
             metadata.file_attributes() & REPARSE_POINT == 0
                 && if directory {
@@ -501,7 +537,7 @@ mod windows {
         })
     }
 
-    fn protected_components(path: &Path) -> bool {
+    pub(crate) fn protected_components(path: &Path) -> bool {
         use std::path::{Component, Prefix};
         matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
             && path.is_absolute()
@@ -530,7 +566,7 @@ mod windows {
         numeric_version(version)
     }
 
-    fn executable() -> Result<PathBuf, ProgramUpdateOutcome> {
+    pub(crate) fn executable() -> Result<PathBuf, ProgramUpdateOutcome> {
         let registry = RegKey::predef(HKEY_LOCAL_MACHINE)
             .open_subkey_with_flags(
                 "SOFTWARE\\Microsoft\\Windows\\CurrentVersion",
@@ -621,7 +657,7 @@ mod windows {
         })
     }
 
-    fn command(path: &Path, args: &[String]) -> Command {
+    pub(crate) fn command(path: &Path, args: &[String]) -> Command {
         let mut command = Command::new(path);
         command
             .env_remove("TYPESAFE_API_KEY")
@@ -636,39 +672,12 @@ mod windows {
         command
     }
 
-    // Drain continuously so a noisy child cannot block; retain at most MAX_OUTPUT.
-    // A detached drain thread may survive inherited pipes; poll never waits on it.
-    fn drain(mut reader: impl Read + Send + 'static) -> Receiver<Result<Vec<u8>, ()>> {
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let mut chunk = [0; 8192];
-            let mut exceeded = false;
-            loop {
-                match reader.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        let remaining = MAX_OUTPUT.saturating_sub(bytes.len());
-                        bytes.extend_from_slice(&chunk[..count.min(remaining)]);
-                        exceeded |= count > remaining;
-                    }
-                    Err(_) => {
-                        let _ = sender.send(Err(()));
-                        return;
-                    }
-                }
-            }
-            let _ = sender.send(if exceeded { Err(()) } else { Ok(bytes) });
-        });
-        receiver
+    pub(crate) struct Probe {
+        pub code: u32,
+        pub stdout: Vec<u8>,
     }
 
-    struct Probe {
-        code: u32,
-        stdout: Vec<u8>,
-    }
-
-    fn probe(path: &Path, args: &[&str]) -> Result<Probe, ProgramUpdateOutcome> {
+    pub(crate) fn probe(path: &Path, args: &[&str]) -> Result<Probe, ProgramUpdateOutcome> {
         probe_with_timeout(path, args, CHECK_TIMEOUT)
     }
 

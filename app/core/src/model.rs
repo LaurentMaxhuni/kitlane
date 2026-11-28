@@ -51,6 +51,16 @@ pub enum InventorySource {
     MacosBundle,
     Flatpak,
     Manual,
+    /// Current-user MSIX packages (Microsoft Store or sideloaded). New in
+    /// 2026-11; older peers and account services may not accept it on the wire.
+    WindowsMsix,
+}
+
+impl InventorySource {
+    /// Sources every deployed account service and older desktop build accept.
+    pub fn is_legacy_wire(self) -> bool {
+        !matches!(self, Self::WindowsMsix)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,8 +72,8 @@ pub struct InstalledApp {
     pub version: Option<String>,
     pub scope: InstallScope,
     pub source: InventorySource,
-    /// Observed bundle ID, full Flatpak app/architecture/branch ref, or
-    /// catalog-recognized Windows uninstall identifier.
+    /// Observed bundle ID, full Flatpak app/architecture/branch ref, MSIX
+    /// package family name, or catalog-recognized Windows uninstall identifier.
     /// Metadata alone does not verify identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_id: Option<String>,
@@ -204,6 +214,30 @@ mod tests {
             serde_json::to_value(&app).unwrap(),
             serde_json::from_str::<serde_json::Value>(old).unwrap()
         );
+    }
+
+    #[test]
+    fn legacy_sources_keep_their_wire_names_and_msix_is_additive() {
+        for (source, wire) in [
+            (InventorySource::WindowsRegistry, "\"windows_registry\""),
+            (InventorySource::MacosBundle, "\"macos_bundle\""),
+            (InventorySource::Flatpak, "\"flatpak\""),
+            (InventorySource::Manual, "\"manual\""),
+            (InventorySource::WindowsMsix, "\"windows_msix\""),
+        ] {
+            assert_eq!(serde_json::to_string(&source).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<InventorySource>(wire).unwrap(),
+                source
+            );
+            assert_eq!(
+                source.is_legacy_wire(),
+                source != InventorySource::WindowsMsix
+            );
+        }
+        let old = r#"{"device":{"id":"6f1c3d2e-8a4b-4c5d-9e6f-7a8b9c0d1e2f","name":"Old","platform":"linux","architecture":"x86_64"},"scanned_at_unix_secs":1,"apps":[{"id":"a","name":"A","publisher":null,"version":null,"scope":"user","source":"flatpak","native_id":"org.example.App/x86_64/stable","origin":"flathub"},{"id":"b","name":"B","publisher":"P","version":"1","scope":"machine","source":"windows_registry"},{"id":"c","name":"C","publisher":null,"version":null,"scope":"unknown","source":"macos_bundle","native_id":"org.example.c"}],"warnings":["w"]}"#;
+        let snapshot: InventorySnapshot = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&snapshot).unwrap(), old);
     }
 
     #[test]

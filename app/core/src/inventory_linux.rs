@@ -199,7 +199,7 @@ mod records {
 }
 
 #[cfg(target_os = "linux")]
-mod native {
+pub(crate) mod native {
     use super::records::*;
     use super::*;
     use crate::model::InstallScope;
@@ -212,7 +212,7 @@ mod native {
     const EXECUTABLE: &str = "/usr/bin/flatpak";
     const DEADLINE: Duration = Duration::from_secs(10);
 
-    fn trusted_executable() -> Result<(), InventoryError> {
+    pub(crate) fn trusted_executable() -> Result<(), InventoryError> {
         for path in ["/", "/usr", "/usr/bin", EXECUTABLE] {
             let metadata = std::fs::symlink_metadata(path).map_err(|_| {
                 InventoryError::SourceUnavailable("Trusted Flatpak executable is unavailable")

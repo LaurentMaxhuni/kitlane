@@ -19,11 +19,18 @@ pub(super) struct Index {
     packages: Vec<(String, String)>,
     codes: Vec<(String, usize)>,
     pairs: Vec<(String, String, usize)>,
+    /// Lowercase MSIX package family names owned by exactly one package.
+    families: Vec<(String, usize)>,
 }
 
 impl Index {
     pub(super) fn contains_id(&self, id: &str) -> bool {
         self.packages.iter().any(|(candidate, _)| candidate == id)
+    }
+
+    /// Read-only `(package id, display name)` view for `catalog::search`.
+    pub(super) fn package_entries(&self) -> &[(String, String)] {
+        &self.packages
     }
 
     pub(super) fn generated_on(&self) -> &str {
@@ -34,7 +41,7 @@ impl Index {
             return Err("WinGet index byte limit exceeded".into());
         }
         let index: Self = serde_json::from_str(json).map_err(|error| error.to_string())?;
-        if index.schema_version != 2
+        if index.schema_version != 3
             || index.source_url != SOURCE_URL
             || index.source_sha256.len() != 64
             || !index.source_sha256.bytes().all(|c| c.is_ascii_hexdigit())
@@ -45,6 +52,7 @@ impl Index {
             || index.codes.is_empty()
             || index.codes.len() > 500_000
             || index.pairs.len() > 500_000
+            || index.families.len() > 100_000
         {
             return Err("Invalid WinGet index metadata or limits".into());
         }
@@ -75,7 +83,32 @@ impl Index {
                 return Err("Invalid, duplicate or unsorted WinGet metadata pair".into());
             }
         }
+        for (position, (family, package)) in index.families.iter().enumerate() {
+            if !valid_family(family)
+                || *package >= index.packages.len()
+                || (position > 0 && index.families[position - 1].0 >= *family)
+            {
+                return Err("Invalid, duplicate or unsorted WinGet package family".into());
+            }
+        }
         Ok(index)
+    }
+
+    /// Exact package family name lookup. Family names compare case-insensitively.
+    pub(super) fn find_family(&self, family: &str) -> Option<(&str, &str)> {
+        if !family.is_ascii() {
+            return None;
+        }
+        let family = family.to_ascii_lowercase();
+        if !valid_family(&family) {
+            return None;
+        }
+        let position = self
+            .families
+            .binary_search_by(|(key, _)| key.cmp(&family))
+            .ok()?;
+        let (id, name) = &self.packages[self.families[position].1];
+        Some((id, name))
     }
 
     pub(super) fn find_metadata(&self, name: &str, publisher: &str) -> Option<(&str, &str)> {
@@ -148,6 +181,22 @@ fn metadata_key(value: &str) -> Option<String> {
     (!key.is_empty()).then_some(key)
 }
 
+/// Lowercase `<name>_<publisher hash>` package family name, as Windows forms them.
+pub(crate) fn valid_family(family: &str) -> bool {
+    let Some((name, publisher)) = family.split_once('_') else {
+        return false;
+    };
+    (3..=50).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b".-".contains(&c))
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && publisher.len() == 13
+        && publisher
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
 pub(super) fn package_url(id: &str) -> String {
     format!(
         "https://github.com/microsoft/winget-pkgs/tree/master/manifests/{}/{}",
@@ -177,10 +226,11 @@ mod tests {
 
     fn fixture() -> serde_json::Value {
         serde_json::json!({
-            "schema_version": 2, "source_url": SOURCE_URL,
+            "schema_version": 3, "source_url": SOURCE_URL,
             "source_sha256": "0".repeat(64), "source_updated_on": "2026-10-15",
             "generated_on": "2026-10-15", "packages": [["Vendor.App", "Example"]],
-            "codes": [["example_is1", 0]], "pairs": [["example", "vendor", 0]]
+            "codes": [["example_is1", 0]], "pairs": [["example", "vendor", 0]],
+            "families": [["vendor.example_abcdefghjk123", 0]]
         })
     }
 
@@ -206,7 +256,8 @@ mod tests {
             assert!(Index::from_json(&json.to_string()).is_err());
         }
         for (field, value) in [
-            ("schema_version", serde_json::json!(3)),
+            ("schema_version", serde_json::json!(2)),
+            ("schema_version", serde_json::json!(4)),
             (
                 "source_url",
                 serde_json::json!("https://other.example/index"),
@@ -219,6 +270,48 @@ mod tests {
             json[field] = value;
             assert!(Index::from_json(&json.to_string()).is_err());
         }
+    }
+
+    #[test]
+    fn package_families_are_exact_case_insensitive_and_validated() {
+        let index = Index::from_json(&fixture().to_string()).unwrap();
+        assert_eq!(
+            index.find_family("Vendor.Example_abcdefghjk123"),
+            Some(("Vendor.App", "Example"))
+        );
+        for family in [
+            "vendor.example_abcdefghjk12",
+            "vendor.example",
+            "vendor.example_abcdefghjk123 ",
+            "vendor.example.beta_abcdefghjk123",
+            "vendor.exämple_abcdefghjk123",
+        ] {
+            assert_eq!(index.find_family(family), None, "{family}");
+        }
+        for families in [
+            serde_json::json!([["Vendor.Example_abcdefghjk123", 0]]),
+            serde_json::json!([["vendor.example_abcdefghjk123", 1]]),
+            serde_json::json!([["b.app_abcdefghjk123", 0], ["a.app_abcdefghjk123", 0]]),
+            serde_json::json!([
+                ["vendor.example_abcdefghjk123", 0],
+                ["vendor.example_abcdefghjk123", 0]
+            ]),
+            serde_json::json!([["not a family", 0]]),
+        ] {
+            let mut json = fixture();
+            json["families"] = families;
+            assert!(Index::from_json(&json.to_string()).is_err());
+        }
+        // Ambiguous upstream families (Firefox stable and ESR share one) are omitted.
+        let bundled = bundled().unwrap();
+        assert_eq!(
+            bundled.find_family("Mozilla.MozillaFirefox_gmpnhwe7bv608"),
+            None
+        );
+        assert_eq!(
+            bundled.find_family("Microsoft.WindowsTerminal_8wekyb3d8bbwe"),
+            Some(("Microsoft.WindowsTerminal", "Windows Terminal"))
+        );
     }
 
     #[test]

@@ -330,6 +330,144 @@ fn expiry_and_vault_failures_leave_no_usable_session() {
     }
 }
 
+fn serve(listener: TcpListener, responses: Vec<(&'static str, String)>) -> Vec<String> {
+    let mut requests = Vec::new();
+    for (status, body) in responses {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 65536];
+        // Read headers, then the declared body.
+        loop {
+            let count = stream.read(&mut chunk).unwrap_or(0);
+            bytes.extend_from_slice(&chunk[..count]);
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            if let Some(end) = text.find(
+                "
+
+",
+            ) {
+                let length = text[..end]
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if bytes.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            if count == 0 {
+                break;
+            }
+        }
+        requests.push(String::from_utf8_lossy(&bytes).to_string());
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status}
+Content-Length: {}
+Connection: close
+
+{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+    }
+    requests
+}
+
+#[test]
+fn msix_records_are_uploaded_only_when_the_service_accepts_them() {
+    use kitlane_core::model::{InstallScope, InstalledApp, InventorySource};
+    for (sources_status, sources_body, uploaded) in [
+        (
+            "404 Not Found",
+            r#"{"error":"Not found."}"#.to_owned(),
+            false,
+        ),
+        // The currently deployed service answers unknown /v2 routes with 401.
+        (
+            "401 Unauthorized",
+            r#"{"error":"Unauthorized."}"#.to_owned(),
+            false,
+        ),
+        (
+            "200 OK",
+            r#"{"sources":["windows_registry","macos_bundle","flatpak","manual"]}"#.to_owned(),
+            false,
+        ),
+        (
+            "200 OK",
+            r#"{"sources":["windows_registry","macos_bundle","flatpak","manual","windows_msix"]}"#
+                .to_owned(),
+            true,
+        ),
+    ] {
+        let vault = Arc::new(MemoryVault::default());
+        let mut client = Client::with_vault("https://account.example", &device(), vault).unwrap();
+        client
+            .accept(Credentials {
+                access_token: "a".repeat(43),
+                refresh_token: "b".repeat(43),
+                device_id: client.device.id.clone(),
+                account: Account {
+                    account_id: kitlane_core::new_device_id(),
+                    email: "test@example.com".into(),
+                    name: "Test".into(),
+                },
+                expires_at: now() + 900,
+            })
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        client.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let app = |id: &str, source| InstalledApp {
+            id: id.into(),
+            name: "App".into(),
+            publisher: None,
+            version: None,
+            scope: InstallScope::User,
+            source,
+            native_id: (source == InventorySource::WindowsMsix)
+                .then(|| "Vendor.App_abcdefghjk123".into()),
+            origin: None,
+        };
+        let snapshot = InventorySnapshot {
+            device: client.device.clone(),
+            scanned_at_unix_secs: now(),
+            apps: vec![
+                app("registry", InventorySource::WindowsRegistry),
+                app("store", InventorySource::WindowsMsix),
+            ],
+            warnings: vec![],
+        };
+        let handle = thread::spawn(move || {
+            serve(
+                listener,
+                vec![
+                    (sources_status, sources_body),
+                    ("200 OK", r#"{"ok":true}"#.into()),
+                    ("200 OK", r#"{"peers":[]}"#.into()),
+                ],
+            )
+        });
+        assert_eq!(client.sync(&snapshot).unwrap(), vec![]);
+        let requests = handle.join().unwrap();
+        assert!(requests[0].starts_with("GET /v2/inventory/sources"));
+        assert!(!requests[0].to_ascii_lowercase().contains("authorization:"));
+        assert!(requests[1].starts_with("PUT /v2/inventory"));
+        assert!(requests[1].contains(r#""source":"windows_registry""#));
+        assert_eq!(requests[1].contains("windows_msix"), uploaded);
+        assert!(requests[2].starts_with("GET /v2/inventory?sources=windows_msix "));
+    }
+}
+
 #[test]
 fn installation_proof_survives_account_signout_and_metadata_update_uses_authenticated_api() {
     let vault = Arc::new(MemoryVault::default());

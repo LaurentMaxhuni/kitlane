@@ -12,6 +12,7 @@ impl KitlaneApp {
         self.pairing = None;
         self.pairing_transition = None;
         self.sync = SyncUi::default();
+        self.claude.sign_out();
     }
     pub(super) fn sign_in_view(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(self.dark);

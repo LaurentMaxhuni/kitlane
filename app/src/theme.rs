@@ -274,6 +274,7 @@ pub enum Icon {
     Maximize,
     Restore,
     Close,
+    Assistant,
 }
 
 pub fn icon(ui: &mut egui::Ui, kind: Icon, size: f32, color: Color32) -> Response {
@@ -319,6 +320,7 @@ pub fn icon_image(kind: Icon, size: f32, color: Color32) -> egui::Image<'static>
         Icon::Maximize => asset!("square"),
         Icon::Restore => asset!("copy"),
         Icon::Close => asset!("x"),
+        Icon::Assistant => asset!("message-circle"),
     };
     egui::Image::from_bytes(uri, bytes)
         .fit_to_exact_size(egui::vec2(size, size))

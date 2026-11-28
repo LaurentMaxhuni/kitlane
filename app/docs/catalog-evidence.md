@@ -1,6 +1,6 @@
 # Catalog evidence
 
-Current package-manager matching and refresh instructions are documented in [Package catalogs](package-catalogs.md). The 2026-10-16 expansion adds Homebrew/Flathub associations and conservative WinGet name/publisher matching alongside exact uninstall codes. Package listings establish OS-family availability, with source links and requirements notes; they do not verify binaries, official maintenance or device compatibility. Curated vendor restrictions take precedence over community packages.
+Current package-manager matching and refresh instructions are documented in [Package catalogs](package-catalogs.md). The 2026-10-16 expansion adds Homebrew/Flathub associations and conservative WinGet name/publisher matching alongside exact uninstall codes. The 2026-11-28 refresh adds exact MSIX package family names from the WinGet index and 750 explicit WinGet links whose fetched manifest `PackageUrl` exactly equals the linked Homebrew/Flathub homepages; see [link evidence](../core/catalog/provider-link-evidence.json). Package listings establish OS-family availability, with source links and requirements notes; they do not verify binaries, official maintenance or device compatibility. Curated vendor restrictions take precedence over community packages.
 
 The records below document the original vendor-reviewed catalog and earlier snapshots. Historical statements about unmatched macOS/Flatpak apps or provider-only availability are superseded by the package catalog expansion.
 
@@ -26,21 +26,13 @@ The records below document the original vendor-reviewed catalog and earlier snap
 
 The build bundles a compact import of Microsoft's [WinGet source index](https://cdn.winget.microsoft.com/cache/source2.msix), with no runtime download, package-manager dependency, executable invocation, installation or source-agreement acceptance. The upstream source has 15,645 package records; only packages with unambiguous, valid product codes are imported. Exact registration identifiers cover MSI GUIDs and named uninstall keys, including historical versions retained upstream. Shared codes across different packages, malformed metadata and unsupported index schemas are excluded or rejected. Name similarity and publisher normalization are not used.
 
-The checked-in [index](../core/catalog/winget-index.json) records its source URL, source update date, generation date and source archive SHA-256: `712fdaf54275f710c7316d253589ebf74102ac9f3ddace2e5de01087e7c36d8e`. This hash records provenance; it is not vendor-signature verification. Microsoft's MIT license is included beside the data and copied into all native release packages.
+The checked-in [index](../core/catalog/winget-index.json) records its source URL, source update date, generation date and source archive SHA-256. The 2026-10-15 import recorded `712fdaf54275f710c7316d253589ebf74102ac9f3ddace2e5de01087e7c36d8e`; the current 2026-11-28 index records `45660c46260eef2024ea5c0b633d9116fb12f70ea57c244b192d1bd609b6c643`. This hash records provenance; it is not vendor-signature verification. Microsoft's MIT license is included beside the data and copied into all native release packages.
 
 Provider identities are namespaced as `winget:<PackageIdentifier>`. An explicit `winget_id` alias maps an imported identifier to an existing curated product, preserving cross-device identity and its reviewed availability. App details distinguish curated metadata from WinGet identifier matches. Imported-only products have no reviewed OS claims, including Windows: a community package listing does not prove official native vendor support.
 
 Windows inventory exposes only registration keys recognized by this index; unrecognized keys remain private. Older saved/shared snapshots without identifiers still use curated matching until a rescan. Matching uses a process-wide validated index and binary search, so it does not rebuild or scan the entire provider catalog per app.
 
-Refresh explicitly from the repository root with Python 3.11+ (stdlib only):
-
-```powershell
-$catalogSource = Join-Path $env:TEMP 'kitlane-winget-source2.msix'
-Invoke-WebRequest 'https://cdn.winget.microsoft.com/cache/source2.msix' -OutFile $catalogSource
-python app/tools/import-winget-catalog.py --source $catalogSource --output app/core/catalog/winget-index.json --generated-on 2026-10-15
-python -m unittest discover -s app/tools/tests -v
-cargo test --manifest-path app/Cargo.toml -p kitlane-core --locked
-```
+Refresh with Python 3.11+ (stdlib only) using the [current refresh steps](package-catalogs.md#refresh): download into a new empty directory and run the importers with `python -I`.
 
 Set the generation date to the actual refresh date. Inspect the resulting source hash and catalog diff before committing. The importer bounds archive/database/output sizes and record counts, rejects unknown schemas, sorts deterministically, removes ambiguous codes after registry case folding, and replaces the output atomically only after successful validation. It never fetches or runs an installer.
 
@@ -80,7 +72,7 @@ Evidence URLs point to documentation or source pages, never executable artifacts
 
 ## Validation
 
-Schema version, catalog byte/product/rule/evidence limits, duplicate product IDs, duplicate name/publisher pairs, duplicate native identifiers, exact three-platform ordering, bounded text, HTTPS page URLs and calendar-valid review dates are checked before use. Schema v1 catalogs without the optional `native_match_rules` field remain accepted; their Windows associations retain identical semantics. Native rules currently permit only reviewed macOS bundle IDs. Available/unavailable claims and every identity rule require evidence; unknown support can remain without evidence. Unexpected fields are rejected. Source truth remains a human review responsibility: structural checks cannot prove a vendor claim.
+Schema version, catalog byte/product/rule/evidence limits, duplicate product IDs, duplicate name/publisher pairs, duplicate native identifiers, exact three-platform ordering, bounded text, HTTPS page URLs and calendar-valid review dates are checked before use. Schema v1 catalogs without the optional `native_match_rules` field remain accepted; their Windows associations retain identical semantics. Native rules currently permit only reviewed macOS bundle IDs. MSIX/Store apps are matched through WinGet package family names rather than curated rules, because the WinGet index carries that data. Available/unavailable claims and every identity rule require evidence; unknown support can remain without evidence. Unexpected fields are rejected. Source truth remains a human review responsibility: structural checks cannot prove a vendor claim.
 
 Unit tests cover reviewed pairs and bundle IDs, publisher mismatch/missing publisher, missing/wrong native IDs, cross-source ID collisions, unreviewed editions/forks/aliases, unsupported inventory sources, malformed observations, ambiguous rules, backward catalogs, duplicate products/platforms, unsupported schema, missing evidence, URL schemes/credentials, invalid dates, unknown fields and byte limits.
 

@@ -3,7 +3,7 @@ use super::*;
 use crate::theme;
 use kitlane_core::{
     maintenance::{MaintenanceAction, MaintenanceState, ProgramPolicy},
-    model::InstalledApp,
+    model::{InstalledApp, InventorySource},
     suggestions::{Preferences, Suggestion},
 };
 use std::{
@@ -199,7 +199,7 @@ impl FeatureWorker {
 #[derive(Default)]
 pub(super) struct Features {
     worker: Option<FeatureWorker>,
-    state: MaintenanceState,
+    pub(super) state: MaintenanceState,
     configured: bool,
     key_input: String,
     consent: bool,
@@ -265,13 +265,21 @@ impl Features {
                 FeatureEvent::State(state, configured) => {
                     if self.initialized
                         && state.jobs.iter().any(|job| {
-                            job.kind == kitlane_core::maintenance::JobKind::ProgramUpdate
-                                && job.status == kitlane_core::maintenance::JobStatus::Succeeded
-                                && !self
-                                    .state
-                                    .jobs
-                                    .iter()
-                                    .any(|old| old.id == job.id && old.status == job.status)
+                            matches!(
+                                (job.kind, job.status),
+                                (
+                                    kitlane_core::maintenance::JobKind::ProgramUpdate
+                                        | kitlane_core::maintenance::JobKind::ProgramInstall,
+                                    kitlane_core::maintenance::JobStatus::Succeeded
+                                ) | (
+                                    kitlane_core::maintenance::JobKind::ProgramInstall,
+                                    kitlane_core::maintenance::JobStatus::Current
+                                )
+                            ) && !self
+                                .state
+                                .jobs
+                                .iter()
+                                .any(|old| old.id == job.id && old.status == job.status)
                         })
                     {
                         self.rescan_needed = true;
@@ -349,6 +357,8 @@ impl KitlaneApp {
                 ui.collapsing("Choose apps for automatic updates", |ui| {
                     let mut any = false;
                     for (app, matched) in snapshot.apps.iter().zip(&self.matches) {
+                        // Program updates verify uninstall-registry installs only.
+                        if app.source != InventorySource::WindowsRegistry { continue; }
                         let MatchOutcome::Matched(product) = matched else { continue; };
                         let Some(winget_id) = &product.winget_id else { continue; };
                         any = true;
@@ -365,7 +375,7 @@ impl KitlaneApp {
             }
             ui.collapsing("Update activity", |ui| {
                 if self.features.state.jobs.is_empty() { ui.label("No update jobs yet."); }
-                for job in self.features.state.jobs.clone().into_iter().rev().take(12) {
+                for job in self.features.state.activity_jobs(12) {
                     ui.collapsing(format!("{} · {:?}", job.display_name, job.status), |ui| {
                         ui.label(&job.outcome);
                         if let Some(version) = &job.old_version { ui.label(format!("Previous version: {version}")); }
@@ -456,6 +466,10 @@ impl KitlaneApp {
     }
 
     pub(super) fn program_update_control(&mut self, ui: &mut egui::Ui, app: &InstalledApp) {
+        // Program updates verify uninstall-registry installs only; MSIX apps abstain.
+        if app.source != InventorySource::WindowsRegistry {
+            return;
+        }
         let winget_id = self
             .snapshot
             .as_ref()

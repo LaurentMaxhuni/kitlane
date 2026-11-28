@@ -200,6 +200,25 @@ impl Index {
             .map(|position| &self.packages[*position])
     }
 
+    /// Read-only `(canonical_id, provider label, package id, names)` view for
+    /// local candidate retrieval in `catalog::search`.
+    pub(super) fn search_entries(&self) -> impl Iterator<Item = (&str, &str, &str, &[String])> {
+        self.packages.iter().map(|package| {
+            (
+                package.canonical_id.as_str(),
+                package.provider.label(),
+                package.id.as_str(),
+                package.names.as_slice(),
+            )
+        })
+    }
+
+    /// Display name of the first package in a canonical group, if the group exists.
+    pub(super) fn group_name(&self, canonical: &str) -> Option<&str> {
+        let position = self.groups.get(canonical)?.first()?;
+        Some(self.packages[*position].name.as_str())
+    }
+
     pub(super) fn enrich(&self, product: &mut Product) {
         let Some(positions) = self.groups.get(&product.id) else {
             return;

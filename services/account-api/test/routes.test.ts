@@ -37,3 +37,14 @@ test('an abusive installation cannot exhaust another installation sign-in allowa
   const other=await app.request('/v2/auth/attempts',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...body,device_proof:'d'.repeat(43)})});
   assert.equal(other.status,200,'Each private installation proof must have its own allowance');
 });
+
+test('inventory source capability is public, static and never touches the database',async()=>{
+  let queries=0;
+  const pool={query:async()=>{queries++;throw new Error('DATABASE_SECRET_SENTINEL');}} as unknown as Pool;
+  const app=createApp(pool,configuration,{html:'',script:''});
+  const response=await app.request('/v2/inventory/sources');
+  assert.equal(response.status,200); assert.equal(queries,0);
+  assert.deepEqual(await response.json(),{sources:['windows_registry','macos_bundle','flatpak','manual','windows_msix']});
+  const peers=await app.request('/v2/inventory?sources=windows_msix');
+  assert.equal(peers.status,401); assert.equal(queries,0);
+});

@@ -45,6 +45,7 @@ impl KitlaneApp {
         });
         ui.add_space(16.0);
         self.suggestions_view(ui, &app);
+        self.library_ai_match(ui, &app);
         if close {
             self.selected_app = None;
         }
