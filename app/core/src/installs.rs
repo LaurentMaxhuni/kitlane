@@ -14,8 +14,8 @@
 
 use crate::{
     catalog::{Catalog, InstallTarget, MatchOutcome, PackageManager},
-    maintenance::{InstallJob, valid_package_version},
-    model::{DeviceInfo, InstalledApp, InventorySnapshot, Platform},
+    maintenance::{InstallJob, PackageScope, valid_package_version},
+    model::{DeviceInfo, InstallScope, InstalledApp, InventorySnapshot, Platform},
     program_updates::{
         ProgramUpdateOutcome, ProgramUpdateReason as Reason, exit_reason,
         inventory_warnings_allow_update, validate_source_export,
@@ -28,6 +28,15 @@ const MAX_NOTE: usize = 1024;
 pub const FLATHUB_URL: &str = "https://dl.flathub.org/repo/";
 /// WinGet installer types whose result the uninstall-registry inventory can observe.
 const WINGET_INSTALLER_TYPES: [&str; 6] = ["exe", "msi", "wix", "nullsoft", "inno", "burn"];
+/// APPINSTALLER_CLI_ERROR_NO_APPLICABLE_INSTALLER (WinGet return codes).
+const WINGET_NO_APPLICABLE_INSTALLER: u32 = 0x8A15_0010;
+/// Cancellation codes after a machine-scope install was launched:
+/// APPINSTALLER_CLI_ERROR_INSTALL_CANCELLED_BY_USER (WinGet-documented), and
+/// HRESULT_FROM_WIN32(ERROR_CANCELLED), which Windows reports when the UAC consent
+/// prompt is declined (Windows-documented, not listed by WinGet).
+const WINGET_DECLINED: [u32; 2] = [0x8A15_010C, 0x8007_04C7];
+/// APPINSTALLER_CLI_ERROR_INSTALLER_PROHIBITS_ELEVATION (WinGet return codes).
+const WINGET_PROHIBITS_ELEVATION: u32 = 0x8A15_0056;
 
 /// What the provider reports about the exact package, shown before confirmation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,11 +55,20 @@ pub struct PackageDetails {
     pub installer_type: Option<String>,
     /// Extra provider facts such as Flatpak runtimes or Homebrew caveats.
     pub notes: Vec<String>,
+    /// Installer scope the details describe. Machine only for WinGet packages with no
+    /// acceptable user-scope installer; installing then needs administrator approval.
+    pub scope: PackageScope,
 }
 
 impl PackageDetails {
     pub fn requires_acceptance(&self) -> bool {
         self.agreements.is_some()
+    }
+
+    /// Machine-wide install: Windows asks for administrator approval and it affects
+    /// every user of this computer. Requires the separate explicit consent.
+    pub fn requires_administrator(&self) -> bool {
+        self.scope == PackageScope::Machine
     }
 
     /// Fingerprint of what the user reviewed. It is not a security hash; it detects
@@ -92,6 +110,11 @@ pub enum InstallOutcome {
         reason: Reason,
         detail: String,
     },
+    /// The user declined Windows' administrator prompt for a machine-scope install,
+    /// and a fresh scan shows nothing was installed. Never retried automatically.
+    AdministratorDeclined {
+        detail: String,
+    },
     Unsupported,
 }
 
@@ -127,8 +150,8 @@ pub(crate) fn winget_source_args() -> Vec<String> {
     ])
 }
 
-/// `--scope user` matches the install filter, so the installer shown is the one run.
-pub(crate) fn winget_show_args(id: &str) -> Vec<String> {
+/// The `--scope` filter matches the install command, so the installer shown is the one run.
+pub(crate) fn winget_show_args(id: &str, scope: PackageScope) -> Vec<String> {
     owned(&[
         "show",
         "--id",
@@ -137,15 +160,21 @@ pub(crate) fn winget_show_args(id: &str) -> Vec<String> {
         "--source",
         "winget",
         "--scope",
-        "user",
+        scope.arg(),
         "--disable-interactivity",
         "--authentication-mode",
         "silent",
     ])
 }
 
-/// Agreement acceptance is passed only for an explicit, recorded user consent.
-pub(crate) fn winget_install_args(id: &str, version: &str, accept_agreements: bool) -> Vec<String> {
+/// Agreement acceptance is passed only for an explicit, recorded user consent. Machine
+/// scope never elevates Kitlane: WinGet or the installer asks Windows for approval.
+pub(crate) fn winget_install_args(
+    id: &str,
+    version: &str,
+    scope: PackageScope,
+    accept_agreements: bool,
+) -> Vec<String> {
     let mut args = owned(&[
         "install",
         "--id",
@@ -156,7 +185,7 @@ pub(crate) fn winget_install_args(id: &str, version: &str, accept_agreements: bo
         "--version",
         version,
         "--scope",
-        "user",
+        scope.arg(),
         "--silent",
         "--disable-interactivity",
         "--authentication-mode",
@@ -220,10 +249,20 @@ fn install_args(job: &InstallJob, arch: Option<&str>) -> Result<Vec<String>, Ins
             "Package identifier or version is not a safe argument",
         ));
     }
+    // Defense in depth: machine scope only with validated administrator consent.
+    if job.scope == PackageScope::Machine && !job.approves_administrator() {
+        return Err(attention(
+            Reason::Elevation,
+            "Machine-wide install was not approved; review it again in Devices",
+        ));
+    }
     Ok(match job.manager {
-        PackageManager::Winget => {
-            winget_install_args(&job.package_id, &job.version, job.accepts_agreements())
-        }
+        PackageManager::Winget => winget_install_args(
+            &job.package_id,
+            &job.version,
+            job.scope,
+            job.accepts_agreements(),
+        ),
         PackageManager::Homebrew => brew_install_args(&job.package_id),
         PackageManager::Flathub => flatpak_install_args(
             &job.package_id,
@@ -245,7 +284,11 @@ fn bounded(text: &str, max: usize) -> Option<String> {
 
 /// Parses English `winget show` text for exactly `id`. Duplicate fields, missing
 /// header, dependencies and installer types inventory cannot observe are refused.
-pub(crate) fn parse_winget_show(output: &str, id: &str) -> Result<PackageDetails, InstallOutcome> {
+pub(crate) fn parse_winget_show(
+    output: &str,
+    id: &str,
+    scope: PackageScope,
+) -> Result<PackageDetails, InstallOutcome> {
     const TOP_LEVEL: [&str; 22] = [
         "Version",
         "Publisher",
@@ -385,14 +428,18 @@ pub(crate) fn parse_winget_show(output: &str, id: &str) -> Result<PackageDetails
         .ok_or_else(|| {
             attention(
                 Reason::UnsupportedInstaller,
-                "WinGet did not report an installer for this computer",
+                format!(
+                    "WinGet did not report a {}-scope installer for this computer",
+                    scope.arg()
+                ),
             )
         })?;
     if !WINGET_INSTALLER_TYPES.contains(&installer_type.as_str()) {
         return Err(attention(
             Reason::UnsupportedInstaller,
             format!(
-                "Installer type '{}' cannot be verified by Kitlane's inventory; install it manually",
+                "The {}-scope installer type '{}' cannot be verified by Kitlane's inventory",
+                scope.arg(),
                 bounded(&installer_type, 64).unwrap_or_default()
             ),
         ));
@@ -417,6 +464,7 @@ pub(crate) fn parse_winget_show(output: &str, id: &str) -> Result<PackageDetails
         },
         installer_type: Some(installer_type),
         notes: Vec::new(),
+        scope,
     })
 }
 
@@ -524,6 +572,7 @@ pub(crate) fn parse_brew_info(json: &[u8], token: &str) -> Result<PackageDetails
         agreements: None,
         installer_type: bounded(&format!("cask: {}", kinds.join(", ")), 256),
         notes,
+        scope: PackageScope::User,
     })
 }
 
@@ -616,6 +665,7 @@ pub(crate) fn parse_flatpak_info(
         agreements: None,
         installer_type: Some("flatpak app".into()),
         notes,
+        scope: PackageScope::User,
     })
 }
 
@@ -647,7 +697,7 @@ fn stdout(manager: PackageManager, output: ProbeOutput) -> Result<Vec<u8>, Insta
         Ok(output.stdout)
     } else {
         Err(attention(
-            install_reason(manager, output.code),
+            install_reason(manager, PackageScope::User, output.code),
             format!(
                 "{} package check returned 0x{:08X}",
                 manager.label(),
@@ -657,10 +707,15 @@ fn stdout(manager: PackageManager, output: ProbeOutput) -> Result<Vec<u8>, Insta
     }
 }
 
-fn install_reason(manager: PackageManager, code: u32) -> Reason {
+/// Install-only mapping; the shared `exit_reason` used by updates is unchanged.
+fn install_reason(manager: PackageManager, scope: PackageScope, code: u32) -> Reason {
     match manager {
         // NO_APPLICABLE_INSTALLER under `--scope user`: only an administrator install exists.
-        PackageManager::Winget if code == 0x8A15_0010 => Reason::Elevation,
+        PackageManager::Winget if code == WINGET_NO_APPLICABLE_INSTALLER => match scope {
+            PackageScope::User => Reason::Elevation,
+            PackageScope::Machine => Reason::UnsupportedInstaller,
+        },
+        PackageManager::Winget if code == WINGET_PROHIBITS_ELEVATION => Reason::Elevation,
         PackageManager::Winget => exit_reason(code),
         PackageManager::Homebrew | PackageManager::Flathub => Reason::ProviderFailed,
     }
@@ -722,6 +777,45 @@ fn catalog() -> Result<Catalog, InstallOutcome> {
         .map_err(|_| attention(Reason::AmbiguousIdentity, "Product catalog unavailable"))
 }
 
+fn winget_details(
+    runner: &mut dyn Runner,
+    id: &str,
+    scope: PackageScope,
+) -> Result<PackageDetails, InstallOutcome> {
+    let output = runner.probe(&winget_show_args(id, scope))?;
+    if output.code == WINGET_NO_APPLICABLE_INSTALLER {
+        return Err(attention(
+            Reason::UnsupportedInstaller,
+            format!(
+                "WinGet reported no applicable {}-scope installer for this computer",
+                scope.arg()
+            ),
+        ));
+    }
+    let show = stdout(PackageManager::Winget, output)?;
+    parse_winget_show(&String::from_utf8_lossy(&show), id, scope)
+}
+
+fn detail(outcome: &InstallOutcome) -> &str {
+    match outcome {
+        InstallOutcome::NeedsUserAction { detail, .. }
+        | InstallOutcome::AdministratorDeclined { detail } => detail,
+        _ => "",
+    }
+}
+
+/// None reported, or a type inventory cannot observe: the only refusals that permit
+/// re-inspecting in machine scope.
+fn no_acceptable_installer(outcome: &InstallOutcome) -> bool {
+    matches!(
+        outcome,
+        InstallOutcome::NeedsUserAction {
+            reason: Reason::UnsupportedInstaller,
+            ..
+        }
+    )
+}
+
 pub(crate) fn inspect_with(
     runner: &mut dyn Runner,
     device: &DeviceInfo,
@@ -738,8 +832,25 @@ pub(crate) fn inspect_with(
                     "WinGet source does not match the official Microsoft source configuration",
                 ));
             }
-            let show = stdout(target.manager, runner.probe(&winget_show_args(id))?)?;
-            parse_winget_show(&String::from_utf8_lossy(&show), id)
+            // User scope first. Machine scope only when user scope offers no acceptable
+            // installer; every other refusal (dependencies, agreements format, identity,
+            // provider errors) stops here without a machine-scope query.
+            match winget_details(runner, id, PackageScope::User) {
+                Err(user) if no_acceptable_installer(&user) => {
+                    match winget_details(runner, id, PackageScope::Machine) {
+                        Err(machine) if no_acceptable_installer(&machine) => Err(attention(
+                            Reason::UnsupportedInstaller,
+                            format!(
+                                "{}. {}; install it manually",
+                                detail(&user),
+                                detail(&machine)
+                            ),
+                        )),
+                        result => result,
+                    }
+                }
+                result => result,
+            }
         }
         PackageManager::Homebrew => {
             let info = stdout(target.manager, runner.probe(&brew_info_args(id))?)?;
@@ -792,6 +903,17 @@ pub(crate) fn start_with(
         url: job.source_url.clone(),
     };
     let details = inspect_with(runner.as_mut(), device, &target)?;
+    if details.scope != job.scope {
+        // A reviewed user install never silently becomes machine-wide, nor the reverse.
+        return Err(attention(
+            Reason::DetailsChanged,
+            format!(
+                "WinGet now offers a {}-scope installer instead of the {}-scope installer you reviewed; review the proposal again",
+                details.scope.arg(),
+                job.scope.arg()
+            ),
+        ));
+    }
     if details.version != job.version || details.terms() != job.terms {
         return Err(attention(
             Reason::DetailsChanged,
@@ -815,44 +937,82 @@ pub(crate) fn start_with(
         catalog,
         product_id: job.product_id.clone(),
         manager: job.manager,
+        scope: job.scope,
         result: None,
     })
 }
 
-/// Success requires a newly observed app matched to the same canonical product.
+/// WinGet results must land in the requested scope: HKCU (user) or HKLM (machine).
+/// Homebrew and Flatpak keep their own inventory scope labels and are not filtered.
+fn in_scope(app: &InstalledApp, manager: PackageManager, scope: PackageScope) -> bool {
+    match (manager, scope) {
+        (PackageManager::Winget, PackageScope::User) => app.scope == InstallScope::User,
+        (PackageManager::Winget, PackageScope::Machine) => app.scope == InstallScope::Machine,
+        _ => true,
+    }
+}
+
+/// Success requires a newly observed app matched to the same canonical product, in
+/// the requested scope.
 fn verify(
     catalog: &Catalog,
     product_id: &str,
     manager: PackageManager,
+    scope: PackageScope,
     after: Result<InventorySnapshot, InstallOutcome>,
     code: u32,
 ) -> InstallOutcome {
+    // (product seen in any scope, product seen in the requested scope)
     let observed = after
         .ok()
         .filter(|snapshot| snapshot.validate().is_ok())
         .map(|snapshot| {
-            product_apps(catalog, &snapshot, product_id)
-                .first()
-                .map(|app| (*app).clone())
+            let apps = product_apps(catalog, &snapshot, product_id);
+            let any = !apps.is_empty();
+            let matched = apps
+                .into_iter()
+                .find(|app| in_scope(app, manager, scope))
+                .cloned();
+            (any, matched)
         });
     if code != 0 {
-        let seen = if matches!(observed, Some(Some(_))) {
+        // A declined UAC prompt for a machine install, confirmed by a readable scan
+        // showing nothing installed, is a distinct terminal outcome without retries.
+        if manager == PackageManager::Winget
+            && scope == PackageScope::Machine
+            && WINGET_DECLINED.contains(&code)
+            && matches!(observed, Some((false, _)))
+        {
+            return InstallOutcome::AdministratorDeclined {
+                detail: format!(
+                    "Administrator approval declined (WinGet returned 0x{code:08X}); a fresh scan shows nothing was installed"
+                ),
+            };
+        }
+        let seen = if matches!(observed, Some((true, _))) {
             "the product now appears in inventory"
         } else {
             "the product was not observed in inventory"
         };
         return attention(
-            install_reason(manager, code),
+            install_reason(manager, scope, code),
             format!("{} returned 0x{code:08X}; {seen}", manager.label()),
         );
     }
     match observed {
-        Some(Some(app)) => InstallOutcome::Installed {
+        Some((_, Some(app))) => InstallOutcome::Installed {
             app_id: app.id,
             display_name: app.name,
             version: app.version,
         },
-        Some(None) => attention(
+        Some((true, None)) => attention(
+            Reason::VerificationFailed,
+            format!(
+                "Installer exited successfully, but the product appears outside the requested {} scope",
+                scope.arg()
+            ),
+        ),
+        Some((false, None)) => attention(
             Reason::VerificationFailed,
             "Installer exited successfully, but a fresh inventory scan shows no installation of this product",
         ),
@@ -870,6 +1030,7 @@ pub struct RunningInstall {
     catalog: Catalog,
     product_id: String,
     manager: PackageManager,
+    scope: PackageScope,
     result: Option<InstallOutcome>,
 }
 
@@ -888,7 +1049,14 @@ impl RunningInstall {
             Ok(None) => return None,
             Ok(Some(code)) => {
                 let after = self.runner.scan();
-                verify(&self.catalog, &self.product_id, self.manager, after, code)
+                verify(
+                    &self.catalog,
+                    &self.product_id,
+                    self.manager,
+                    self.scope,
+                    after,
+                    code,
+                )
             }
             Err(()) => attention(
                 Reason::VerificationFailed,

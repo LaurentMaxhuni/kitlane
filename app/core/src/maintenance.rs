@@ -31,6 +31,8 @@ pub struct ProgramPolicy {
     pub enabled: bool,
 }
 
+// A few short-lived queued requests; boxing would only add churn to the ledger code.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MaintenanceAction {
@@ -64,8 +66,40 @@ pub struct InstallJob {
     /// Present only when the user ticked the per-package agreement checkbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreements_accepted: Option<AgreementAcceptance>,
+    /// WinGet installer scope shown in the dialog. Omitted for user scope, so user
+    /// install jobs written before machine scope existed load and rewrite unchanged.
+    #[serde(default, skip_serializing_if = "PackageScope::is_user")]
+    pub scope: PackageScope,
+    /// Present only when the user ticked "Allow administrator install" for a
+    /// machine-scope package. Required for, and only allowed with, machine scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub administrator_approved: Option<AgreementAcceptance>,
 }
 
+/// Installer scope requested from the package manager. Only WinGet uses machine scope,
+/// and only when no acceptable user-scope installer exists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageScope {
+    #[default]
+    User,
+    Machine,
+}
+
+impl PackageScope {
+    pub fn is_user(&self) -> bool {
+        *self == Self::User
+    }
+
+    pub fn arg(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Machine => "machine",
+        }
+    }
+}
+
+/// Recorded explicit consent for one exact package version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgreementAcceptance {
@@ -92,11 +126,22 @@ impl InstallJob {
             && self.terms.bytes().all(|b| b.is_ascii_hexdigit())
             && text(&self.source_url, 2048)
             && self.source_url.starts_with("https://")
-            && self.agreements_accepted.as_ref().is_none_or(|accepted| {
-                accepted.package_id == self.package_id
-                    && accepted.version == self.version
-                    && accepted.accepted_at > 0
-            });
+            && self
+                .agreements_accepted
+                .as_ref()
+                .is_none_or(|accepted| self.consent_matches(accepted))
+            // Machine scope exists only for WinGet and always carries its own consent;
+            // user scope never carries an administrator approval.
+            && match self.scope {
+                PackageScope::User => self.administrator_approved.is_none(),
+                PackageScope::Machine => {
+                    self.manager == PackageManager::Winget
+                        && self
+                            .administrator_approved
+                            .as_ref()
+                            .is_some_and(|approved| self.consent_matches(approved))
+                }
+            };
         if valid {
             Ok(())
         } else {
@@ -104,10 +149,26 @@ impl InstallJob {
         }
     }
 
+    fn consent_matches(&self, consent: &AgreementAcceptance) -> bool {
+        consent.package_id == self.package_id
+            && consent.version == self.version
+            && consent.accepted_at > 0
+    }
+
     pub fn accepts_agreements(&self) -> bool {
         self.agreements_accepted.as_ref().is_some_and(|accepted| {
             accepted.package_id == self.package_id && accepted.version == self.version
         })
+    }
+
+    /// True only for a machine-scope WinGet job with recorded administrator consent.
+    pub fn approves_administrator(&self) -> bool {
+        self.scope == PackageScope::Machine
+            && self.manager == PackageManager::Winget
+            && self
+                .administrator_approved
+                .as_ref()
+                .is_some_and(|approved| self.consent_matches(approved))
     }
 }
 
@@ -580,6 +641,20 @@ mod tests {
             terms: "0123456789abcdef".into(),
             source_url: "https://winget.run/pkg/VideoLAN/VLC".into(),
             agreements_accepted: None,
+            scope: PackageScope::User,
+            administrator_approved: None,
+        }
+    }
+
+    fn machine_install_job() -> InstallJob {
+        InstallJob {
+            scope: PackageScope::Machine,
+            administrator_approved: Some(AgreementAcceptance {
+                package_id: "VideoLAN.VLC".into(),
+                version: "3.0.24".into(),
+                accepted_at: 1_700_000_000,
+            }),
+            ..install_job()
         }
     }
 
@@ -619,6 +694,54 @@ mod tests {
             fs::read_to_string(f.0.join("maintenance.json")).unwrap(),
             old
         );
+    }
+
+    #[test]
+    fn user_scope_install_ledgers_from_before_machine_scope_rewrite_unchanged() {
+        // Literal shape written by 1d5a176: a user-scope install job and request, no scope field.
+        let old = r#"{"schema":1,"device":null,"programs":[],"kitlane_auto_update":false,"requests":[{"id":"6f9d4b8e-7c1a-4b2e-9a51-3f0c2d7e8a14","action":{"install_program":{"display_name":"VLC media player","install":{"product_id":"vlc","manager":"winget","package_id":"VideoLAN.VLC","version":"3.0.24","terms":"0123456789abcdef","source_url":"https://winget.run/pkg/VideoLAN/VLC","agreements_accepted":{"package_id":"VideoLAN.VLC","version":"3.0.24","accepted_at":1700000000}}}},"created_at":5}],"jobs":[{"id":"0b7f8e2a-3c4d-4e5f-8a9b-1c2d3e4f5a6b","kind":"program_install","status":"failed","app_id":null,"winget_id":null,"display_name":"VLC media player","old_version":null,"new_version":"3.0.24","provenance":"Explicit install","outcome":"Elevation: needs administrator","created_at":1,"updated_at":2,"pid":null,"automatic":false,"install":{"product_id":"vlc","manager":"winget","package_id":"VideoLAN.VLC","version":"3.0.24","terms":"0123456789abcdef","source_url":"https://winget.run/pkg/VideoLAN/VLC"}}],"next_check_at":0,"agent_status":"Ready","accepted_alternatives":{}}"#;
+        let state: MaintenanceState = serde_json::from_str(old).unwrap();
+        state.validate().unwrap();
+        let install = state.jobs[0].install.as_ref().unwrap();
+        assert_eq!(install.scope, PackageScope::User);
+        assert!(install.administrator_approved.is_none());
+        assert!(!install.approves_administrator());
+        assert_eq!(serde_json::to_string(&state).unwrap(), old);
+        let f = Fixture::new();
+        fs::create_dir_all(&f.0).unwrap();
+        fs::write(f.0.join("maintenance.json"), old).unwrap();
+        f.store().mutate(|_| Ok(())).unwrap();
+        assert_eq!(
+            fs::read_to_string(f.0.join("maintenance.json")).unwrap(),
+            old
+        );
+    }
+
+    #[test]
+    fn machine_scope_install_jobs_record_administrator_consent() {
+        let f = Fixture::new();
+        let install = machine_install_job();
+        assert!(install.approves_administrator());
+        let mut record = job(JobKind::ProgramInstall);
+        record.install = Some(install.clone());
+        f.store().mutate(|s| s.add_job(record.clone())).unwrap();
+        let bytes = fs::read_to_string(f.0.join("maintenance.json")).unwrap();
+        assert!(bytes.contains(r#""scope":"machine""#));
+        assert!(bytes.contains(r#""administrator_approved":{"package_id":"VideoLAN.VLC""#));
+        let loaded = f.store().load().unwrap();
+        assert_eq!(loaded.jobs[0].install.as_ref(), Some(&install));
+        // Unknown scopes and unknown consent fields are rejected.
+        for tampered in [
+            bytes.replacen(r#""scope":"machine""#, r#""scope":"system""#, 1),
+            bytes.replacen(
+                r#""accepted_at":1700000000}"#,
+                r#""accepted_at":1700000000,"x":1}"#,
+                1,
+            ),
+        ] {
+            fs::write(f.0.join("maintenance.json"), tampered).unwrap();
+            assert!(f.store().load().is_err());
+        }
     }
 
     #[test]
@@ -689,7 +812,45 @@ mod tests {
             s
         };
         valid().validate().unwrap();
-        let cases: [fn(&mut MaintenanceJob); 9] = [
+        let cases: [fn(&mut MaintenanceJob); 15] = [
+            // Machine scope without, or with mismatched, administrator consent.
+            |j| j.install.as_mut().unwrap().scope = PackageScope::Machine,
+            |j| {
+                *j.install.as_mut().unwrap() = InstallJob {
+                    version: "3.0.25".into(),
+                    ..machine_install_job()
+                }
+            },
+            |j| {
+                let mut install = machine_install_job();
+                install.administrator_approved.as_mut().unwrap().package_id = "Other.App".into();
+                *j.install.as_mut().unwrap() = install;
+            },
+            |j| {
+                let mut install = machine_install_job();
+                install.administrator_approved.as_mut().unwrap().accepted_at = 0;
+                *j.install.as_mut().unwrap() = install;
+            },
+            // User scope never carries an administrator approval.
+            |j| {
+                *j.install.as_mut().unwrap() = InstallJob {
+                    scope: PackageScope::User,
+                    ..machine_install_job()
+                }
+            },
+            // Machine scope is WinGet-only.
+            |j| {
+                *j.install.as_mut().unwrap() = InstallJob {
+                    manager: PackageManager::Homebrew,
+                    package_id: "vlc".into(),
+                    administrator_approved: Some(AgreementAcceptance {
+                        package_id: "vlc".into(),
+                        version: "3.0.24".into(),
+                        accepted_at: 1,
+                    }),
+                    ..machine_install_job()
+                }
+            },
             |j| j.automatic = true,
             |j| j.install = None,
             |j| j.winget_id = Some("VideoLAN.VLC".into()),
@@ -717,6 +878,9 @@ mod tests {
             case(&mut s.jobs[0]);
             assert!(s.validate().is_err(), "case {index}");
         }
+        let mut s = valid();
+        s.jobs[0].install = Some(machine_install_job());
+        s.validate().unwrap();
         // Other kinds never carry an install payload.
         let mut s = MaintenanceState::default();
         let mut check = job(JobKind::KitlaneCheck);

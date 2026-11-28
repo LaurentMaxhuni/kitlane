@@ -7,6 +7,7 @@ use kitlane_core::{
     installs::{self, InstallOutcome, PackageDetails},
     maintenance::{
         AgreementAcceptance, InstallJob, JobKind, JobStatus, MaintenanceAction, MaintenanceJob,
+        PackageScope,
     },
     planner::PlanStatus,
 };
@@ -24,7 +25,10 @@ pub(super) enum InstallStage {
     Fetching,
     Review {
         details: Box<PackageDetails>,
+        /// Package agreements checkbox.
         accepted: bool,
+        /// Separate "Allow administrator install" checkbox for machine-scope packages.
+        administrator: bool,
     },
     Submitting,
     Queued,
@@ -37,6 +41,7 @@ impl InstallStage {
             (Self::Fetching, InstallEvent::Details(Ok(details))) => Self::Review {
                 details,
                 accepted: false,
+                administrator: false,
             },
             (Self::Fetching, InstallEvent::Details(Err(error)))
             | (Self::Submitting, InstallEvent::Queued(Err(error))) => Self::Failed(error),
@@ -46,8 +51,11 @@ impl InstallStage {
         }
     }
 
+    /// Both consents are independent and each is required when it applies.
     fn can_confirm(&self) -> bool {
-        matches!(self, Self::Review { details, accepted } if !details.requires_acceptance() || *accepted)
+        matches!(self, Self::Review { details, accepted, administrator }
+            if (!details.requires_acceptance() || *accepted)
+                && (!details.requires_administrator() || *administrator))
     }
 }
 
@@ -64,11 +72,22 @@ pub(super) struct InstallUi {
     dialog: Option<InstallDialog>,
 }
 
-/// Ledger request built only from what the user reviewed. Agreement consent is
-/// recorded (package, version, time) only when the explicit checkbox was ticked.
+/// Ledger request built only from what the user reviewed. Agreement and administrator
+/// consent are each recorded (package, version, time) only when their own explicit
+/// checkbox was ticked.
 fn install_request(dialog: &InstallDialog, now: u64) -> Option<InstallJob> {
-    let InstallStage::Review { details, accepted } = &dialog.stage else {
+    let InstallStage::Review {
+        details,
+        accepted,
+        administrator,
+    } = &dialog.stage
+    else {
         return None;
+    };
+    let consent = || AgreementAcceptance {
+        package_id: dialog.target.id.clone(),
+        version: details.version.clone(),
+        accepted_at: now,
     };
     if !dialog.stage.can_confirm()
         || details.id != dialog.target.id
@@ -84,19 +103,18 @@ fn install_request(dialog: &InstallDialog, now: u64) -> Option<InstallJob> {
         version: details.version.clone(),
         terms: details.terms(),
         source_url: dialog.target.url.clone(),
-        agreements_accepted: (*accepted && details.requires_acceptance()).then(|| {
-            AgreementAcceptance {
-                package_id: dialog.target.id.clone(),
-                version: details.version.clone(),
-                accepted_at: now,
-            }
-        }),
+        agreements_accepted: (*accepted && details.requires_acceptance()).then(consent),
+        scope: details.scope,
+        administrator_approved: (*administrator && details.requires_administrator()).then(consent),
     })
 }
 
 fn describe(outcome: InstallOutcome) -> String {
     match outcome {
         InstallOutcome::NeedsUserAction { reason, detail } => format!("{detail} ({reason:?})"),
+        InstallOutcome::AdministratorDeclined { detail } => {
+            format!("Administrator approval declined: {detail}")
+        }
         InstallOutcome::Unsupported => "Installs are not supported on this computer".into(),
         InstallOutcome::Installed { display_name, .. }
         | InstallOutcome::AlreadyInstalled { display_name } => {
@@ -130,11 +148,25 @@ fn install_status(job: &MaintenanceJob) -> String {
             "Needs review in Settings \u{2192} Automatic updates \u{2192} Update activity"
         }
         JobStatus::Failed => "Install needs attention",
+        JobStatus::Cancelled if job.outcome.starts_with("Administrator approval declined") => {
+            "Not installed"
+        }
         JobStatus::Cancelled => "Install cancelled",
         JobStatus::Unsupported => "Install unsupported here",
         JobStatus::Available => "Install pending",
     };
     format!("{status} \u{b7} {}", job.outcome)
+}
+
+/// Shown for every machine-scope package before the user can confirm.
+const MACHINE_WIDE_NOTE: &str = "This install is machine-wide: it affects all users of this computer, and Windows will ask for administrator approval. WinGet offers no user-only installer that Kitlane can verify for this package. Kitlane itself does not run as administrator. If you decline the Windows prompt, nothing is installed and nothing is retried. A restart request stops the job for your review.";
+const ADMINISTRATOR_CONSENT: &str = "Allow administrator install";
+
+fn scope_label(scope: PackageScope) -> &'static str {
+    match scope {
+        PackageScope::User => "Your user only",
+        PackageScope::Machine => "Machine-wide (all users)",
+    }
 }
 
 fn unverified(manager: PackageManager) -> Option<&'static str> {
@@ -442,7 +474,19 @@ impl KitlaneApp {
                                 ui.label(format!("Checking package details with {}\u{2026}", manager.label()));
                             });
                         }
-                        InstallStage::Review { details, accepted } => {
+                        InstallStage::Review { details, accepted, administrator } => {
+                            // Machine scope is stated first, before any other detail.
+                            if details.requires_administrator() {
+                                egui::Frame::new().stroke(egui::Stroke::new(1.0, p.warning_text)).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                                    ui.add(egui::Label::new(RichText::new("Machine-wide install: administrator approval required").strong().color(p.warning_text)).wrap());
+                                    ui.add(egui::Label::new(RichText::new(MACHINE_WIDE_NOTE).color(p.warning_text)).wrap());
+                                });
+                                ui.checkbox(administrator, ADMINISTRATOR_CONSENT);
+                                if !*administrator {
+                                    caption(ui, "Installing machine-wide requires this separate approval.", p);
+                                }
+                                ui.add_space(8.0);
+                            }
                             egui::Grid::new("install-details").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                                 let rows = [
                                     ("Package", Some(details.name.clone())),
@@ -450,8 +494,10 @@ impl KitlaneApp {
                                     ("Version", Some(details.version.clone())),
                                     ("License", details.license.clone()),
                                     ("Installer type", details.installer_type.clone()),
+                                    ("Scope", Some(scope_label(details.scope).into())),
                                 ];
-                                for (label, value) in rows {
+                                // Scope is a WinGet choice; Homebrew and Flatpak installs are per-user.
+                                for (label, value) in rows.into_iter().filter(|(label, _)| *label != "Scope" || manager == PackageManager::Winget) {
                                     caption(ui, label, p);
                                     ui.add(egui::Label::new(value.unwrap_or_else(|| "Not reported".into())).wrap());
                                     ui.end_row();
@@ -465,7 +511,7 @@ impl KitlaneApp {
                             for note in &details.notes {
                                 caption(ui, note, p);
                             }
-                            if manager == PackageManager::Winget {
+                            if manager == PackageManager::Winget && !details.requires_administrator() {
                                 caption(ui, "Installs for your user only. If the package needs administrator rights or a restart, the job stops and asks for your review.", p);
                             }
                             if let Some(agreements) = &details.agreements {
@@ -533,6 +579,14 @@ mod tests {
             agreements: agreements.map(str::to_owned),
             installer_type: Some("wix".into()),
             notes: vec![],
+            scope: PackageScope::User,
+        }
+    }
+
+    fn machine_details(agreements: Option<&str>) -> PackageDetails {
+        PackageDetails {
+            scope: PackageScope::Machine,
+            ..details(agreements)
         }
     }
 
@@ -554,7 +608,69 @@ mod tests {
         dialog(InstallStage::Review {
             details: Box::new(details(agreements)),
             accepted,
+            administrator: false,
         })
+    }
+
+    fn machine_review(
+        agreements: Option<&str>,
+        accepted: bool,
+        administrator: bool,
+    ) -> InstallDialog {
+        dialog(InstallStage::Review {
+            details: Box::new(machine_details(agreements)),
+            accepted,
+            administrator,
+        })
+    }
+
+    #[test]
+    fn machine_scope_needs_its_own_administrator_consent_in_addition_to_agreements() {
+        let terms = Some("EULA https://example.test/eula");
+        let consent = AgreementAcceptance {
+            package_id: "VideoLAN.VLC".into(),
+            version: "3.0.24".into(),
+            accepted_at: 5,
+        };
+        // Every combination of the two checkboxes for a machine package with agreements.
+        for (accepted, administrator) in [(false, false), (true, false), (false, true)] {
+            let dialog = machine_review(terms, accepted, administrator);
+            assert!(!dialog.stage.can_confirm(), "{accepted} {administrator}");
+            assert!(install_request(&dialog, 5).is_none());
+        }
+        let request = install_request(&machine_review(terms, true, true), 5).unwrap();
+        request.validate().unwrap();
+        assert_eq!(request.scope, PackageScope::Machine);
+        assert!(request.approves_administrator() && request.accepts_agreements());
+        assert_eq!(request.administrator_approved, Some(consent.clone()));
+        // Without agreements, the administrator checkbox alone gates the request.
+        assert!(install_request(&machine_review(None, false, false), 5).is_none());
+        let request = install_request(&machine_review(None, false, true), 5).unwrap();
+        request.validate().unwrap();
+        assert!(request.agreements_accepted.is_none());
+        assert_eq!(request.administrator_approved, Some(consent));
+        // A user-scope package never records administrator consent, even if ticked.
+        let user = dialog(InstallStage::Review {
+            details: Box::new(details(None)),
+            accepted: false,
+            administrator: true,
+        });
+        let request = install_request(&user, 5).unwrap();
+        request.validate().unwrap();
+        assert_eq!(request.scope, PackageScope::User);
+        assert!(request.administrator_approved.is_none());
+        // Fresh details always start with both boxes unticked.
+        let stage = InstallStage::Fetching
+            .apply(InstallEvent::Details(Ok(Box::new(machine_details(None)))));
+        assert!(matches!(
+            stage,
+            InstallStage::Review {
+                accepted: false,
+                administrator: false,
+                ..
+            }
+        ));
+        assert!(!stage.can_confirm());
     }
 
     #[test]
@@ -607,6 +723,7 @@ mod tests {
         let mut other = dialog(InstallStage::Review {
             details: Box::new(details(None)),
             accepted: true,
+            administrator: false,
         });
         if let InstallStage::Review { details, .. } = &mut other.stage {
             details.id = "Evil.VLC".into();
@@ -626,6 +743,12 @@ mod tests {
                 InstallStage::Review {
                     details: Box::new(details(Some("EULA https://example.test/eula"))),
                     accepted: false,
+                    administrator: false,
+                },
+                InstallStage::Review {
+                    details: Box::new(machine_details(Some("EULA https://example.test/eula"))),
+                    accepted: false,
+                    administrator: false,
                 },
                 InstallStage::Submitting,
                 InstallStage::Queued,
@@ -641,7 +764,7 @@ mod tests {
                         time: Some(f64::from(frame)),
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
-                            egui::vec2(1000.0, 720.0),
+                            egui::vec2(1000.0, 1400.0),
                         )),
                         ..Default::default()
                     };
@@ -660,9 +783,21 @@ mod tests {
                     drawn("community-maintained"),
                     "third-party note always shown"
                 );
-                if matches!(stage, InstallStage::Review { .. }) {
+                if let InstallStage::Review { details, .. } = &stage {
                     assert!(drawn("I accept these agreements for VideoLAN.VLC 3.0.24"));
                     assert!(drawn("https://example.test/eula"));
+                    let machine = details.requires_administrator();
+                    // Galleys wrap, so check distinctive fragments of the machine-wide note.
+                    for needle in [
+                        "machine-wide",
+                        "all users of this computer",
+                        "administrator approval",
+                        ADMINISTRATOR_CONSENT,
+                        "Machine-wide (all users)",
+                    ] {
+                        assert_eq!(drawn(needle), machine, "{needle}");
+                    }
+                    assert_eq!(drawn("Installs for your user only"), !machine);
                 }
                 let open = app.installs.dialog.as_ref().expect("dialog stays open");
                 assert_eq!(open.stage, stage, "no input never advances the dialog");
