@@ -65,10 +65,13 @@ fn sibling_agent() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     kitlane_core::agent::sibling(&exe)
 }
+/// Login start and scheduled policies exist only on Windows; tests use this, not `cfg!`, so a
+/// local run with it set to `false` exercises the macOS/Linux behaviour.
+const AUTOMATIC_POLICIES: bool = cfg!(windows);
 /// Login start and automatic policies are Windows-only. On macOS and Linux the agent runs
 /// only on demand for explicit requests and exits once they finish.
 fn automatic(s: &MaintenanceState) -> bool {
-    cfg!(windows) && s.enabled()
+    AUTOMATIC_POLICIES && s.enabled()
 }
 fn explicit_work(s: &MaintenanceState) -> bool {
     !s.requests.is_empty() || s.jobs.iter().any(|j| j.status.active())
@@ -85,7 +88,7 @@ fn stop_if_idle(s: &mut MaintenanceState, agent_lock: &File) -> Result<bool, Str
     agent_lock
         .unlock()
         .map_err(|e| format!("Cannot release agent lock: {e}"))?;
-    s.agent_status = if cfg!(windows) {
+    s.agent_status = if AUTOMATIC_POLICIES {
         "Disabled; background agent stopped"
     } else {
         "Requested work finished; background agent stopped"
@@ -1072,7 +1075,7 @@ mod tests {
         state.kitlane_auto_update = true;
         schedule(&mut state).unwrap();
         // Automatic policies are Windows-only; elsewhere nothing is scheduled.
-        assert_eq!(state.jobs.len(), if cfg!(windows) { 513 } else { 0 });
+        assert_eq!(state.jobs.len(), if AUTOMATIC_POLICIES { 513 } else { 0 });
     }
 
     #[test]
@@ -1083,7 +1086,7 @@ mod tests {
         s.programs.push(policy());
         s.kitlane_auto_update = true;
         schedule(&mut s).unwrap();
-        if !cfg!(windows) {
+        if !AUTOMATIC_POLICIES {
             assert!(s.jobs.is_empty());
             assert_eq!(s.next_check_at, 0);
             return;
@@ -1100,7 +1103,7 @@ mod tests {
         let mut s = MaintenanceState::default();
         s.programs.push(policy());
         s.kitlane_auto_update = true;
-        assert_eq!(automatic(&s), cfg!(windows));
+        assert_eq!(automatic(&s), AUTOMATIC_POLICIES);
         assert!(!explicit_work(&s));
         s.enqueue(MaintenanceAction::InstallProgram {
             display_name: "VLC media player".into(),
@@ -1121,7 +1124,7 @@ mod tests {
         );
         assert_eq!(
             s.jobs.iter().any(|j| j.automatic),
-            cfg!(windows),
+            AUTOMATIC_POLICIES,
             "no automatic jobs outside Windows"
         );
     }
