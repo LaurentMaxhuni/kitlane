@@ -737,7 +737,8 @@ mod tests {
         crate::theme::install_fonts(&ctx);
         crate::theme::apply(&ctx, false);
         egui_extras::install_image_loaders(&ctx);
-        for reduced in [false, true] {
+        // 720 is a compact window; 1400 fits every Review row without scrolling.
+        for (reduced, height) in [(false, 1400.0), (true, 1400.0), (false, 720.0)] {
             for stage in [
                 InstallStage::Fetching,
                 InstallStage::Review {
@@ -764,7 +765,7 @@ mod tests {
                         time: Some(f64::from(frame)),
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
-                            egui::vec2(1000.0, 1400.0),
+                            egui::vec2(1000.0, height),
                         )),
                         ..Default::default()
                     };
@@ -784,20 +785,23 @@ mod tests {
                     "third-party note always shown"
                 );
                 if let InstallStage::Review { details, .. } = &stage {
-                    assert!(drawn("I accept these agreements for VideoLAN.VLC 3.0.24"));
-                    assert!(drawn("https://example.test/eula"));
                     let machine = details.requires_administrator();
-                    // Galleys wrap, so check distinctive fragments of the machine-wide note.
+                    // The machine-wide warning and its checkbox come first, so they are
+                    // visible without scrolling even in a compact window.
                     for needle in [
                         "machine-wide",
                         "all users of this computer",
-                        "administrator approval",
+                        "Windows will ask for administrator approval",
                         ADMINISTRATOR_CONSENT,
-                        "Machine-wide (all users)",
                     ] {
-                        assert_eq!(drawn(needle), machine, "{needle}");
+                        assert_eq!(drawn(needle), machine, "{needle} at {height}");
                     }
-                    assert_eq!(drawn("Installs for your user only"), !machine);
+                    if height > 1000.0 {
+                        assert!(drawn("I accept these agreements for VideoLAN.VLC 3.0.24"));
+                        assert!(drawn("https://example.test/eula"));
+                        assert_eq!(drawn("Machine-wide (all users)"), machine);
+                        assert_eq!(drawn("Installs for your user only"), !machine);
+                    }
                 }
                 let open = app.installs.dialog.as_ref().expect("dialog stays open");
                 assert_eq!(open.stage, stage, "no input never advances the dialog");
