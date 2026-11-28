@@ -72,9 +72,40 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./app/installer/build.ps1 -Compiler "$env:RUNNER_TEMP/inno/ISCC.exe"
+      - name: Packaging layout tests
+        run: node --test app/installer/package-layout.test.mjs
       - name: macOS or Linux package
         if: runner.os != 'Windows'
+        # Builds kitlane and kitlane-agent together and stages both executables.
         run: node app/installer/package.mjs
+      - name: Verify macOS disk image contents
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          disk=$(ls dist/Kitlane-*-macOS-*.dmg)
+          mount=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$disk"
+          trap 'hdiutil detach "$mount"' EXIT
+          for binary in kitlane kitlane-agent; do
+            test -f "$mount/Kitlane.app/Contents/MacOS/$binary"
+            test ! -L "$mount/Kitlane.app/Contents/MacOS/$binary"
+            test -x "$mount/Kitlane.app/Contents/MacOS/$binary"
+          done
+          codesign --verify --strict "$mount/Kitlane.app/Contents/MacOS/kitlane-agent"
+          codesign --verify --deep --strict "$mount/Kitlane.app"
+      - name: Verify Linux archive contents
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=$(ls dist/Kitlane-*-Linux-*.tar.gz)
+          name=$(basename "$archive" .tar.gz)
+          listing=$(tar -tzvf "$archive")
+          for binary in kitlane kitlane-agent; do
+            # Regular, executable files (mode -rwx...), not links.
+            grep -E "^-rwx[^ ]* .* $name/$binary\$" <<<"$listing"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: Kitlane-${{ matrix.platform }}
@@ -110,7 +141,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
           cd dist
-          test "$(find . -maxdepth 1 -name 'Kitlane-*' -type f | wc -l)" -eq 5
-          sha256sum Kitlane-* > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" Kitlane-* SHA256SUMS.txt update-preview-v1.json --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "Kitlane $GITHUB_REF_NAME preview" --notes-file ../app/installer/RELEASE-NOTES.md
+          expected=(
+            "Kitlane-$version-Setup-x64.exe"
+            "Kitlane-$version-macOS-arm64.dmg"
+            "Kitlane-$version-macOS-x64.dmg"
+            "Kitlane-$version-Linux-x64.tar.gz"
+            "Kitlane-$version-Linux-arm64.tar.gz"
+          )
+          test "$(find . -maxdepth 1 -name 'Kitlane-*' -type f | wc -l)" -eq "${#expected[@]}"
+          for file in "${expected[@]}"; do test -f "$file"; done
+          # kitlane-agent ships inside every macOS bundle (checked on the macOS runners) and
+          # beside kitlane in every Linux archive.
+          for arch in x64 arm64; do
+            name="Kitlane-$version-Linux-$arch"
+            listing=$(tar -tzf "$name.tar.gz")
+            for binary in kitlane kitlane-agent; do grep -Fx "$name/$binary" <<<"$listing"; done
+          done
+          sha256sum "${expected[@]}" > SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq "${#expected[@]}"
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" "${expected[@]}" SHA256SUMS.txt update-preview-v1.json --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "Kitlane $GITHUB_REF_NAME preview" --notes-file ../app/installer/RELEASE-NOTES.md

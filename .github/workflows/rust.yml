@@ -33,6 +33,8 @@ jobs:
       - run: cargo +1.97.1 fmt --all --check
       - name: Package catalog importer tests
         run: python -m unittest discover -s tools/tests
+      - name: Packaging layout tests
+        run: node --test installer/package-layout.test.mjs
       - run: cargo +1.97.1 test --workspace --locked
       - run: cargo +1.97.1 clippy --workspace --all-targets --locked -- -D warnings
       - name: Windows installer compiler

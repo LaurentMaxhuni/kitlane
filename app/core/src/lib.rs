@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod ai_match;
 pub mod assistant;
 pub mod catalog;

@@ -25,7 +25,7 @@ The job records a fingerprint of what the user reviewed: ID, version, publisher,
 
 ## Execution (maintenance agent)
 
-Confirming adds an `install_program` request to `maintenance.json` and starts the agent. The agent turns the request into a `program_install` job and saves the job as Running before any external operation. Preflight, in order:
+Confirming adds an `install_program` request to `maintenance.json` and starts the agent on demand from beside the Kitlane executable, on every platform. If the agent cannot be found or started, the request is removed again and the dialog says so. The agent turns the request into a `program_install` job and saves the job as Running before any external operation. Preflight, in order:
 
 1. Validate the job, device and identifier.
 2. Take a fresh inventory scan. On Windows this requires complete inventory, using the same warning allowlist as updates. If the catalog already matches this canonical product, the job ends *Already installed* and no installer runs.
@@ -87,4 +87,5 @@ Devices shows the latest install status under each proposal. Settings → Automa
 - With `--scope user`, some packages resolve to an installer type that Kitlane refuses. VLC, for example, resolves to a portable zip. Packages that only have machine-scope installers need a manual install.
 - Many Linux distributions add `flathub` only to the system installation. The `--user` remote check then stops with *UntrustedSource* until the user adds the Flathub remote to their user installation.
 - Homebrew and Flatpak executors are compiled for their targets and fixture-tested only; they have never run on a real Mac or Linux computer.
-- macOS and Linux packages do not yet ship `kitlane-agent`, so confirming an install there reports that the background agent is missing and leaves nothing queued.
+- macOS and Linux packages now ship `kitlane-agent` beside the UI executable (see [maintenance agent](maintenance-agent.md)). Packaging is checked in CI, but starting the agent from a real `.app` or extracted archive, and Gatekeeper's handling of the nested ad-hoc-signed helper, have not been tried on a real Mac or Linux computer.
+- If the agent cannot be used, confirming an install shows the reason and queues nothing. When it is genuinely absent, for example in a development `cargo run` that did not build it, the message is *Background agent kitlane-agent is missing beside this Kitlane executable…*. On macOS and Linux a symlinked, non-executable or world-writable agent, or a world-writable folder above it, is refused with its own message.

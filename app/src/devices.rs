@@ -376,12 +376,17 @@ impl KitlaneApp {
                     })
                 })?;
                 if let Err(error) = crate::maintenance_agent::ensure_running() {
-                    // Never leave a confirmed install queued for a later, unexpected start.
+                    // Packaged builds ship the agent on every platform; this is reached only
+                    // when it is absent (e.g. a development build) or cannot start. Never leave
+                    // a confirmed install queued for a later, unexpected start.
                     let _ = crate::maintenance_agent::mutate(|state| {
                         state.requests.retain(|request| request.id != id);
                         Ok(())
                     });
-                    return Err(error);
+                    return Err(format!(
+                        "{}. Nothing was queued.",
+                        error.trim_end_matches('.')
+                    ));
                 }
                 Ok(())
             })();

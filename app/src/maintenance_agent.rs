@@ -12,7 +12,6 @@ use kitlane_core::{
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
-    process::Command,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::Duration,
@@ -64,18 +63,35 @@ pub fn hold_ui_lock() -> Result<File, String> {
 }
 fn sibling_agent() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let parent = exe
-        .parent()
-        .ok_or("Executable has no installation directory")?;
-    let agent = parent.join(if cfg!(windows) {
-        "kitlane-agent.exe"
-    } else {
-        "kitlane-agent"
-    });
-    if !agent.is_file() {
-        return Err("Background agent is missing from the Kitlane installation".into());
+    kitlane_core::agent::sibling(&exe)
+}
+/// Login start and automatic policies are Windows-only. On macOS and Linux the agent runs
+/// only on demand for explicit requests and exits once they finish.
+fn automatic(s: &MaintenanceState) -> bool {
+    cfg!(windows) && s.enabled()
+}
+fn explicit_work(s: &MaintenanceState) -> bool {
+    !s.requests.is_empty() || s.jobs.iter().any(|j| j.status.active())
+}
+/// Runs inside `MaintenanceStore::mutate`, so the idle decision and the release of the agent
+/// lock happen under the state lock. A request queued concurrently is either seen here, or is
+/// followed by an `ensure_running` launch that finds the agent lock free. Without this, a
+/// request could land between the idle check and process exit and stay queued until some
+/// later, unexpected start.
+fn stop_if_idle(s: &mut MaintenanceState, agent_lock: &File) -> Result<bool, String> {
+    if automatic(s) || explicit_work(s) {
+        return Ok(false);
     }
-    Ok(agent)
+    agent_lock
+        .unlock()
+        .map_err(|e| format!("Cannot release agent lock: {e}"))?;
+    s.agent_status = if cfg!(windows) {
+        "Disabled; background agent stopped"
+    } else {
+        "Requested work finished; background agent stopped"
+    }
+    .into();
+    Ok(true)
 }
 #[cfg(windows)]
 fn configure_startup(enabled: bool, agent: Option<&Path>) -> Result<(), String> {
@@ -123,35 +139,17 @@ fn configure_startup(enabled: bool, _: Option<&Path>) -> Result<(), String> {
 pub fn ensure_running() -> Result<(), String> {
     let state = load()?;
     let agent = sibling_agent();
-    if let Err(e) = configure_startup(state.enabled(), agent.as_deref().ok()) {
+    if let Err(e) = configure_startup(automatic(&state), agent.as_deref().ok()) {
         mutate(|s| {
             s.agent_status = format!("Startup registration unavailable: {e}");
             Ok(())
         })?;
         return Err(e);
     }
-    if !state.enabled()
-        && state.requests.is_empty()
-        && !state.jobs.iter().any(|j| j.status.active())
-    {
+    if !automatic(&state) && !explicit_work(&state) {
         return Ok(());
     }
-    let agent = agent?;
-    let mut command = Command::new(agent);
-    command
-        .env_remove("TYPESAFE_API_KEY")
-        .env_remove("KITLANE_TYPESAFE_API_KEY")
-        .env_remove("KITLANE_UPDATE_SIGNING_KEY");
-    command.arg("--background");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    command
-        .spawn()
-        .map_err(|e| format!("Cannot launch background agent: {e}"))?;
-    Ok(())
+    kitlane_core::agent::spawn(&agent?)
 }
 fn clean(value: impl AsRef<str>, max: usize) -> String {
     let result: String = value
@@ -297,7 +295,7 @@ fn schedule(s: &mut MaintenanceState) -> Result<(), String> {
         s.requests.remove(0);
     }
     let now = maintenance::now();
-    if s.enabled() && now >= s.next_check_at {
+    if automatic(s) && now >= s.next_check_at {
         for p in s.programs.clone().into_iter().filter(|p| p.enabled) {
             add_unique(s, make_job(JobKind::ProgramCheck, Some(&p), true))?;
         }
@@ -606,8 +604,8 @@ pub fn run() -> Result<(), String> {
     let mut previous_enabled = None;
     loop {
         let state = store.load()?;
-        if previous_enabled != Some(state.enabled()) {
-            let startup = configure_startup(state.enabled(), sibling_agent().ok().as_deref());
+        if previous_enabled != Some(automatic(&state)) {
+            let startup = configure_startup(automatic(&state), sibling_agent().ok().as_deref());
             store.mutate(|s| {
                 s.agent_status = match startup {
                     Ok(()) => "Background agent ready".into(),
@@ -615,7 +613,7 @@ pub fn run() -> Result<(), String> {
                 };
                 Ok(())
             })?;
-            previous_enabled = Some(state.enabled());
+            previous_enabled = Some(automatic(&state));
         }
         if let Some(active) = worker.as_ref() {
             match active.receiver.try_recv() {
@@ -812,18 +810,8 @@ pub fn run() -> Result<(), String> {
             })?;
             if let Some((job, device)) = next {
                 worker = Some(launch_worker(dir.clone(), job, device));
-            } else {
-                let current = store.load()?;
-                if !current.enabled()
-                    && current.requests.is_empty()
-                    && !current.jobs.iter().any(|j| j.status.active())
-                {
-                    store.mutate(|s| {
-                        s.agent_status = "Disabled; background agent stopped".into();
-                        Ok(())
-                    })?;
-                    return Ok(());
-                }
+            } else if store.mutate(|s| stop_if_idle(s, &daemon))? {
+                return Ok(());
             }
         }
         thread::sleep(Duration::from_secs(2));
@@ -1083,7 +1071,8 @@ mod tests {
         }
         state.kitlane_auto_update = true;
         schedule(&mut state).unwrap();
-        assert_eq!(state.jobs.len(), 513);
+        // Automatic policies are Windows-only; elsewhere nothing is scheduled.
+        assert_eq!(state.jobs.len(), if cfg!(windows) { 513 } else { 0 });
     }
 
     #[test]
@@ -1094,10 +1083,121 @@ mod tests {
         s.programs.push(policy());
         s.kitlane_auto_update = true;
         schedule(&mut s).unwrap();
+        if !cfg!(windows) {
+            assert!(s.jobs.is_empty());
+            assert_eq!(s.next_check_at, 0);
+            return;
+        }
         assert_eq!(s.jobs.len(), 2);
         s.next_check_at = 0;
         schedule(&mut s).unwrap();
         assert_eq!(s.jobs.len(), 2);
         assert!(s.next_check_at > maintenance::now() + 6 * 60 * 60 - 1);
+    }
+
+    #[test]
+    fn explicit_requests_run_everywhere_but_automatic_policies_only_on_windows() {
+        let mut s = MaintenanceState::default();
+        s.programs.push(policy());
+        s.kitlane_auto_update = true;
+        assert_eq!(automatic(&s), cfg!(windows));
+        assert!(!explicit_work(&s));
+        s.enqueue(MaintenanceAction::InstallProgram {
+            display_name: "VLC media player".into(),
+            install: install("vlc"),
+        })
+        .unwrap();
+        assert!(explicit_work(&s));
+        schedule(&mut s).unwrap();
+        assert!(s.requests.is_empty());
+        assert!(
+            explicit_work(&s),
+            "the queued install keeps the agent alive"
+        );
+        assert!(
+            s.jobs
+                .iter()
+                .any(|j| j.kind == JobKind::ProgramInstall && !j.automatic)
+        );
+        assert_eq!(
+            s.jobs.iter().any(|j| j.automatic),
+            cfg!(windows),
+            "no automatic jobs outside Windows"
+        );
+    }
+
+    /// `File::try_lock`/`lock_shared` map to `flock` on Unix and `LockFileEx` on Windows,
+    /// so these run unchanged on every CI platform.
+    #[test]
+    fn agent_and_ui_locks_exclude_as_the_coordinator_expects() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "maintenance-locks-{}",
+                kitlane_core::new_device_id()
+            ));
+        let agent = lock_file(&dir, "kitlane-agent.lock").unwrap();
+        agent.try_lock().unwrap();
+        let duplicate = lock_file(&dir, "kitlane-agent.lock").unwrap();
+        assert!(matches!(
+            duplicate.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        agent.unlock().unwrap();
+        duplicate.try_lock().unwrap();
+        duplicate.unlock().unwrap();
+
+        let first = lock_file(&dir, "kitlane-ui.lock").unwrap();
+        first.lock_shared().unwrap();
+        let second = lock_file(&dir, "kitlane-ui.lock").unwrap();
+        second.lock_shared().unwrap();
+        let updater = lock_file(&dir, "kitlane-ui.lock").unwrap();
+        assert!(matches!(
+            updater.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(first);
+        assert!(matches!(
+            updater.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(second);
+        updater.try_lock().unwrap();
+        drop((agent, duplicate, updater));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn idle_agent_releases_its_lock_only_when_no_explicit_work_remains() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "maintenance-idle-{}",
+                kitlane_core::new_device_id()
+            ));
+        let agent = lock_file(&dir, "kitlane-agent.lock").unwrap();
+        agent.try_lock().unwrap();
+        let next = lock_file(&dir, "kitlane-agent.lock").unwrap();
+
+        let mut s = MaintenanceState::default();
+        s.enqueue(MaintenanceAction::InstallProgram {
+            display_name: "VLC media player".into(),
+            install: install("vlc"),
+        })
+        .unwrap();
+        assert!(!stop_if_idle(&mut s, &agent).unwrap());
+        assert!(matches!(
+            next.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+
+        s.requests.clear();
+        s.jobs.clear();
+        assert!(stop_if_idle(&mut s, &agent).unwrap());
+        assert!(s.agent_status.contains("stopped"));
+        // A launch triggered by a request queued after this point acquires the lock.
+        next.try_lock().unwrap();
+        drop((agent, next));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
