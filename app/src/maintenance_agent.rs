@@ -204,11 +204,16 @@ fn make_install_job(display_name: &str, install: InstallJob) -> MaintenanceJob {
         old_version: None,
         new_version: Some(install.version.clone()),
         provenance: format!(
-            "Explicit install confirmed on this computer; exact {} package {} from the catalog{}",
+            "Explicit install confirmed on this computer; exact {} package {} from the catalog{}{}",
             install.manager.label(),
             install.package_id,
             if install.accepts_agreements() {
                 "; package agreements accepted by the user"
+            } else {
+                ""
+            },
+            if install.approves_administrator() {
+                "; machine-wide install for all users, administrator approval allowed by the user"
             } else {
                 ""
             }
@@ -463,6 +468,12 @@ fn install_finished(
                     JobStatus::Failed
                 };
                 j.outcome = clean(format!("{reason:?}: {detail}"), 2048);
+            }
+            // Distinct terminal outcome: a fresh scan already showed nothing installed,
+            // so it neither blocks a later explicit attempt nor is ever retried.
+            InstallOutcome::AdministratorDeclined { detail } => {
+                j.status = JobStatus::Cancelled;
+                j.outcome = clean(format!("Administrator approval declined: {detail}"), 2048);
             }
             InstallOutcome::Unsupported => {
                 j.status = JobStatus::Unsupported;
@@ -962,6 +973,20 @@ mod tests {
             terms: "0123456789abcdef".into(),
             source_url: "https://winget.run/pkg/VideoLAN/VLC".into(),
             agreements_accepted: None,
+            scope: kitlane_core::maintenance::PackageScope::User,
+            administrator_approved: None,
+        }
+    }
+
+    fn machine_install(product: &str) -> InstallJob {
+        InstallJob {
+            scope: kitlane_core::maintenance::PackageScope::Machine,
+            administrator_approved: Some(kitlane_core::maintenance::AgreementAcceptance {
+                package_id: "VideoLAN.VLC".into(),
+                version: "3.0.24".into(),
+                accepted_at: 1_700_000_000,
+            }),
+            ..install(product)
         }
     }
 
@@ -1025,14 +1050,23 @@ mod tests {
         let mut verified = make_install_job("Third", install("third"));
         verified.status = JobStatus::Running;
         verified.pid = Some(322);
+        let mut declined = make_install_job("Fourth", machine_install("fourth"));
+        declined.status = JobStatus::Running;
+        declined.pid = Some(323);
+        assert!(
+            declined
+                .provenance
+                .contains("administrator approval allowed")
+        );
         let ids = [
             launched.id.clone(),
             preflight.id.clone(),
             verified.id.clone(),
+            declined.id.clone(),
         ];
         store
             .mutate(|s| {
-                s.jobs.extend([launched, preflight, verified]);
+                s.jobs.extend([launched, preflight, verified, declined]);
                 Ok(())
             })
             .unwrap();
@@ -1052,12 +1086,31 @@ mod tests {
             },
         )
         .unwrap();
+        install_finished(
+            &store,
+            &ids[3],
+            InstallOutcome::AdministratorDeclined {
+                detail: "Fixture: WinGet returned 0x8A15010C".into(),
+            },
+        )
+        .unwrap();
         let state = store.load().unwrap();
         assert_eq!(state.jobs[0].status, JobStatus::Indeterminate);
         assert_eq!(state.jobs[1].status, JobStatus::Failed);
         assert_eq!(state.jobs[2].status, JobStatus::Succeeded);
         assert_eq!(state.jobs[2].new_version.as_deref(), Some("1.0"));
         assert!(uncertain(&state, &make_install_job("VLC", install("vlc"))));
+        // A declined administrator prompt is distinct: not indeterminate, not blocking.
+        assert_eq!(state.jobs[3].status, JobStatus::Cancelled);
+        assert!(
+            state.jobs[3]
+                .outcome
+                .starts_with("Administrator approval declined")
+        );
+        assert!(!uncertain(
+            &state,
+            &make_install_job("Fourth", machine_install("fourth"))
+        ));
         std::fs::remove_dir_all(directory).unwrap();
     }
 
