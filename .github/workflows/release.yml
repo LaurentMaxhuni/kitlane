@@ -25,7 +25,7 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, platform: Windows-x64 }
-          - { os: macos-14, platform: macOS-arm64 }
+          - { os: macos-15, platform: macOS-arm64 }
           - { os: macos-15-intel, platform: macOS-x64 }
           - { os: ubuntu-22.04, platform: Linux-x64 }
           - { os: ubuntu-24.04-arm, platform: Linux-arm64 }
