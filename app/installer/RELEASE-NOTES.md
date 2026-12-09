@@ -1,8 +1,10 @@
-Native Kitlane 0.2.0 preview for Windows x64, macOS Apple Silicon/Intel, and Linux x64/ARM64.
+Native Kitlane 0.2.1 preview for Windows x64, macOS Apple Silicon/Intel, and Linux x64/ARM64.
 
-Google sign-in and internet access required. This preview connects to the verified **development** account service, using shared development Google OAuth. AI alternatives use an explicitly configured TypeSafe key and per-request consent. Windows x64 adds individually opted-in background WinGet updates. Kitlane self-updates require a provisioned release-signing trust root and signed metadata. Other platforms retain manual updates. Automatic installation of cross-device counterparts is not included.
+This preview improves native controls, settings, Library search, and cross-platform catalog coverage. It restores the Windows maintenance agent after a signed update from v0.2.0. Enable **Keep Kitlane up to date** in Settings for a standard Windows x64 installation to apply future signed releases after the window closes.
 
-- **Windows:** run `Kitlane-0.2.0-Setup-x64.exe`. Per-user installation; Windows 10 1809 or newer, x64. Automatic update policies default off; review their controls in Settings.
+Google sign-in and internet access required. This preview connects to the **development** account service, using shared development Google OAuth. AI alternatives use an explicitly configured TypeSafe key and per-request consent. Windows x64 supports individually opted-in background WinGet updates. macOS and Linux use manual Kitlane updates.
+
+- **Windows:** run `Kitlane-0.2.1-Setup-x64.exe`. Per-user installation; Windows 10 1809 or newer, x64. Automatic update policies default off.
 - **macOS:** open the matching `.dmg`, then drag Kitlane into Applications. macOS 12 or newer. `arm64` is for Apple Silicon; `x64` is for Intel. Packages have an ad-hoc signature, with no Apple Developer signing or notarization. macOS may block them; consult [Apple's guidance](https://support.apple.com/en-us/102445) and your device policy.
 - **Linux:** extract the matching `.tar.gz` and run `./kitlane`. x64 builds require glibc 2.35+; ARM64 builds require glibc 2.39+. Requires a graphical session, OpenGL, D-Bus, and an unlocked Secret Service keyring. See bundled README for runtime packages. Inventory covers Flatpak apps.
 
