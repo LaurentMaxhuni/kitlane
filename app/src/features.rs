@@ -1,6 +1,7 @@
 use super::view::{caption, card};
 use super::*;
 use crate::theme;
+use egui::RichText;
 use kitlane_core::{
     maintenance::{MaintenanceAction, MaintenanceState, ProgramPolicy},
     model::{InstalledApp, InventorySource},
@@ -334,25 +335,24 @@ impl KitlaneApp {
         }
         card(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.heading("Automatic updates");
-            caption(ui, "Choose apps below to update them in the background, including after Kitlane closes. New agreements, pins and restarts need your attention.", p);
-            ui.label(format!("Kitlane {}", env!("CARGO_PKG_VERSION")));
+            ui.label(RichText::new("Automatic updates").size(18.0).strong());
+            ui.label(RichText::new(format!("Kitlane {}", env!("CARGO_PKG_VERSION"))).strong());
             let supported = cfg!(all(windows, target_arch = "x86_64"));
             let self_updates_ready = crate::self_update::signing_configured();
             if !supported { caption(ui, "Automatic updates are currently available on Windows x64. Other platforms require manual updates.", p); }
             let mut kitlane = self.features.state.kitlane_auto_update;
-            if ui.add_enabled(supported && self_updates_ready && self.features.worker.is_some(), egui::Checkbox::new(&mut kitlane, "Keep Kitlane up to date")).changed()
+            let ready = supported && self.features.worker.is_some();
+            if ui.add_enabled_ui(ready && self_updates_ready, |ui| theme::toggle(ui, &mut kitlane, "Keep Kitlane up to date")).inner.changed()
                 && let Some(device) = self.device.clone()
                 && self.features.send(FeatureCommand::Policy { device, programs: self.features.state.programs.clone(), kitlane }) {
                 self.features.state.kitlane_auto_update = kitlane;
             }
             if !self_updates_ready { caption(ui, "Kitlane self-updates are awaiting trusted release-signing setup.", p); }
             caption(ui, "Kitlane installs signed updates after its window closes. Automatic checks run about every six hours.", p);
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(supported && self.features.worker.is_some(), egui::Button::new("Check Kitlane now")).clicked() { self.features.send(FeatureCommand::Queue(MaintenanceAction::CheckKitlane)); }
-                if ui.add_enabled(supported && !self.features.state.programs.is_empty() && self.features.worker.is_some(), egui::Button::new("Check selected apps")).clicked() { self.features.send(FeatureCommand::Queue(MaintenanceAction::CheckPrograms)); }
-            });
-            caption(ui, &self.features.state.agent_status, p);
+            if ui.add_enabled(ready, egui::Button::new("Check Kitlane now")).clicked() { self.features.send(FeatureCommand::Queue(MaintenanceAction::CheckKitlane)); }
+            ui.separator();
+            ui.label(RichText::new("Installed apps").strong());
+            caption(ui, "Selected apps update in the background. New agreements, pins and restarts need your attention.", p);
             if let Some(snapshot) = self.snapshot.clone() {
                 ui.collapsing("Choose apps for automatic updates", |ui| {
                     let mut any = false;
@@ -363,7 +363,7 @@ impl KitlaneApp {
                         let Some(winget_id) = &product.winget_id else { continue; };
                         any = true;
                         let mut enabled = self.features.state.programs.iter().any(|policy| policy.app_id == app.id && policy.winget_id == *winget_id && policy.enabled);
-                        if ui.add_enabled(supported && self.features.worker.is_some(), egui::Checkbox::new(&mut enabled, &app.name)).changed() {
+                        if ui.add_enabled_ui(ready, |ui| theme::toggle(ui, &mut enabled, &app.name)).inner.changed() {
                             let mut programs = self.features.state.programs.clone();
                             programs.retain(|policy| policy.app_id != app.id);
                             programs.push(ProgramPolicy { app_id: app.id.clone(), winget_id: winget_id.clone(), display_name: app.name.clone(), enabled });
@@ -373,6 +373,11 @@ impl KitlaneApp {
                     if !any { ui.label("Rescan your library to find supported program identifiers."); }
                 });
             }
+            if ui.add_enabled(ready && !self.features.state.programs.is_empty(), egui::Button::new("Check selected apps")).clicked() {
+                self.features.send(FeatureCommand::Queue(MaintenanceAction::CheckPrograms));
+            }
+            ui.separator();
+            caption(ui, &self.features.state.agent_status, p);
             ui.collapsing("Update activity", |ui| {
                 if self.features.state.jobs.is_empty() { ui.label("No update jobs yet."); }
                 for job in self.features.state.activity_jobs(12) {
@@ -394,7 +399,7 @@ impl KitlaneApp {
         ui.add_space(16.0);
         card(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.heading("AI recommendations");
+            ui.label(RichText::new("AI recommendations").size(18.0).strong());
             caption(ui, "Open an app's details in your Library to compare alternatives for your workflow. Each request sends only that app, your requirements and relevant candidate facts to TypeSafe.", p);
             ui.label(if self.features.configured { "API key available" } else { "Add your TypeSafe API key to enable suggestions" });
             ui.add(egui::TextEdit::singleline(&mut self.features.key_input).password(true).hint_text("TypeSafe API key").desired_width(f32::INFINITY).char_limit(4096));

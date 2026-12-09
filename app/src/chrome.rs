@@ -1,4 +1,4 @@
-use super::view::{brand, caption};
+use super::view::brand;
 use super::*;
 use crate::theme::{self, Icon};
 use egui::{Color32, Frame, Margin, Sense, Vec2, ViewportCommand};
@@ -29,17 +29,13 @@ impl KitlaneApp {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let brand_response = ui
-                        .horizontal(|ui| brand(ui, self.dark, true))
+                        .horizontal(|ui| brand(ui, self.dark))
                         .response
                         .interact(Sense::CLICK | Sense::DRAG);
                     if brand_response.is_pointer_button_down_on()
                         && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
                     {
                         ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-                    }
-                    if ui.available_width() > 540.0 {
-                        ui.add_space(12.0);
-                        caption(ui, "YOUR PERSONAL WORKSPACE", p);
                     }
                     let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

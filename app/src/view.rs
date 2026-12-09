@@ -33,14 +33,14 @@ pub(super) fn primary(text: &str, p: &Palette, enabled: bool) -> egui::Button<'s
     .min_size(Vec2::new(120.0, 42.0))
 }
 
-pub(super) fn brand(ui: &mut egui::Ui, dark: bool, compact: bool) {
+pub(super) fn brand(ui: &mut egui::Ui, dark: bool) {
     ui.horizontal(|ui| {
         ui.add(
             egui::Image::from_bytes(
                 "bytes://kitlane-app-icon",
                 include_bytes!("../../design-system/assets/icons/app-icon-128.png"),
             )
-            .fit_to_exact_size(Vec2::splat(if compact { 28.0 } else { 34.0 })),
+            .fit_to_exact_size(Vec2::splat(28.0)),
         );
         let (uri, bytes): (&str, &[u8]) = if dark {
             (
@@ -87,88 +87,197 @@ impl KitlaneApp {
 
     fn setup_view(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(self.dark);
-        egui::CentralPanel::default().frame(Frame::new().fill(p.bg).inner_margin(24)).show(ui, |ui| {
-            egui::ScrollArea::vertical().animated(!self.settings.reduced_motion).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(((ui.available_width() - 640.0) / 2.0).max(0.0));
-                    ui.vertical(|ui| {
-                let width = ui.available_width().min(640.0);
+        let short = ui.available_height() < 480.0;
+        let gap = if short { 4.0 } else { 20.0 };
+        let step = self.settings.onboarding_step;
+        let has_device = self.device.is_some();
+        let margin = if short { 12 } else { 24 };
+        let frame = Frame::new().fill(p.bg).inner_margin(margin);
+
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            let width = ui.available_width().min(640.0);
+            let top = ui.next_widget_position().y;
+            let left = ui.next_widget_position().x + (ui.available_width() - width) / 2.0;
+            let height = (ui.ctx().content_rect().bottom() - top - f32::from(margin)).max(0.0);
+            let bounds = egui::Rect::from_min_size(egui::pos2(left, top), Vec2::new(width, height));
+            let action_height = if has_device { 58.0 } else { 0.0 };
+            ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
                 ui.set_width(width);
-                brand(ui, self.dark, false);
-                ui.add_space(24.0);
-                let step = self.settings.onboarding_step;
-                caption(ui, format!("SET UP YOUR WORKSPACE  ·  STEP {} OF 4", step + 1), p);
-                ui.add_space(8.0);
-                ui.add(egui::ProgressBar::new((step + 1) as f32 / 4.0).fill(p.action).desired_height(6.0).desired_width(ui.available_width()));
-                ui.add_space(24.0);
-                if self.device.is_none() {
-                    ui.heading("Getting your workspace ready");
-                    if let Some(error) = &self.error { ui.colored_label(p.danger_text, error); }
-                    else { theme::activity(ui); }
-                    return;
+                if short {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.spacing_mut().interact_size.y = 32.0;
                 }
-                let titles = ["A little setup. A clearer workspace.", "Make Kitlane feel like yours", "Tell us about this computer", "Ready when you are"];
-                ui.label(RichText::new(titles[usize::from(step)]).size(28.0).strong());
-                ui.add_space(12.0);
-                card(p).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.add_enabled_ui(!self.setup_busy, |ui| match step {
-                        0 => {
-                            ui.label("Bring your installed apps into one library and see where they work across your devices.");
-                            ui.add_space(20.0);
-                            theme::icon(ui, Icon::Shield, 28.0, p.info_text);
-                            ui.label(RichText::new("Your library starts here, on this computer.").strong());
-                            ui.add_space(8.0);
-                            caption(ui, "Scanning reads installed-app metadata. Sharing requires optional pairing, explicit consent, and Sync now.", p);
+                let valid = egui::ScrollArea::vertical()
+                    .animated(!self.settings.reduced_motion)
+                    .id_salt(("setup-step", step))
+                    .max_height((height - action_height).max(0.0))
+                    .show(ui, |ui| {
+                        caption(ui, format!("Setup · Step {} of 4", step + 1), p);
+                        ui.add(
+                            egui::ProgressBar::new((step + 1) as f32 / 4.0)
+                                .fill(p.action)
+                                .desired_height(6.0)
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(gap);
+                        if !has_device {
+                            ui.heading("Getting your workspace ready");
+                            if let Some(error) = &self.error {
+                                ui.colored_label(p.danger_text, error);
+                            } else {
+                                theme::activity(ui);
+                            }
+                            return false;
                         }
-                        1 => {
-                            ui.label("Which appearance works best for you?");
-                            ui.add_space(16.0);
-                            ui.horizontal_wrapped(|ui| {
-                                for (dark, label) in [(false, "Light"), (true, "Dark")] {
-                                    if theme::choice(ui, self.dark == dark, label).clicked() {
-                                        self.dark = dark;
-                                        theme::apply(ui.ctx(), dark);
-                                    }
-                                }
+
+                        let titles = [
+                            "Set up Kitlane",
+                            "Choose an appearance",
+                            "Name this computer",
+                            "Review your setup",
+                        ];
+                        ui.label(
+                            RichText::new(titles[usize::from(step)])
+                                .size(if short { 23.0 } else { 28.0 })
+                                .strong(),
+                        );
+                        ui.add_space(gap);
+                        card(p)
+                            .inner_margin(if short { 12 } else { 20 })
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add_enabled_ui(!self.setup_busy, |ui| {
+                                    self.setup_fields(ui, step, gap, p);
+                                });
                             });
-                            ui.add_space(12.0);
-                            caption(ui, "You can change appearance later in Settings.", p);
-                            if theme::toggle(ui, &mut self.settings.reduced_motion, "Reduced motion").changed() { theme::motion(ui.ctx(), self.settings.reduced_motion); }
+
+                        if let Some(error) = &self.error {
+                            ui.colored_label(p.danger_text, error);
                         }
-                        2 => {
-                            let label = ui.label("What should we call this device?");
-                            theme::input(ui, &mut self.setup_name, "For example, Studio workstation", false, 128).labelled_by(label.id);
-                            ui.add_space(20.0);
-                            theme::toggle(ui, &mut self.settings.scan_on_startup, "Scan installed apps now and on future launches");
-                            caption(ui, "Turn this off to scan manually from Library. Scanning does not install, update, or remove apps.", p);
+                        let valid = self.device.as_ref().is_some_and(|device| {
+                            let mut draft = device.clone();
+                            draft.name = self.setup_name.trim().to_owned();
+                            draft.validate().is_ok()
+                        });
+                        if step == 2 && !valid {
+                            ui.colored_label(
+                                p.danger_text,
+                                "Use a device name of 1–128 bytes without control characters.",
+                            );
                         }
-                        _ => {
-                            ui.label(format!("Device: {}", self.setup_name.trim()));
-                            ui.label(format!("Appearance: {}", if self.dark { "Dark" } else { "Light" }));
-                            ui.label(format!("Inventory: {}", if self.settings.scan_on_startup { "Scan on launch" } else { "Manual scans" }));
-                            ui.add_space(20.0);
-                            theme::toggle(ui, &mut self.setup_pair, "Open Devices to pair another computer after setup");
-                            caption(ui, "Optional. Sign in to the same Google account on both computers, then pair them with a short code. No inventory is shared during setup.", p);
+                        valid
+                    })
+                    .inner;
+
+                if has_device {
+                    ui.add_space(gap.min(8.0));
+                    ui.horizontal_wrapped(|ui| {
+                        if step > 0
+                            && ui
+                                .add_enabled(
+                                    !self.setup_busy,
+                                    egui::Button::new("Back").min_size(Vec2::new(100.0, 42.0)),
+                                )
+                                .clicked()
+                        {
+                            self.save_setup_step(step - 1, false);
+                        }
+                        let enabled = !self.setup_busy && valid;
+                        let label = if step == 3 {
+                            "Open Kitlane"
+                        } else {
+                            "Continue"
+                        };
+                        if ui
+                            .add_enabled(enabled, primary(label, p, enabled))
+                            .clicked()
+                        {
+                            self.save_setup_step((step + 1).min(3), step == 3);
+                        }
+                        if self.setup_busy {
+                            theme::activity(ui);
+                            ui.label("Saving your choices…");
                         }
                     });
-                });
-                ui.add_space(16.0);
-                if let Some(error) = &self.error { ui.colored_label(p.danger_text, error); }
-                let valid = self.device.as_ref().is_some_and(|device| {
-                    let mut draft = device.clone(); draft.name = self.setup_name.trim().to_owned(); draft.validate().is_ok()
-                });
-                if step == 2 && !valid { ui.colored_label(p.danger_text, "Use a device name of 1–128 bytes without control characters."); }
-                ui.horizontal_wrapped(|ui| {
-                    if step > 0 && ui.add_enabled(!self.setup_busy, egui::Button::new("Back").min_size(Vec2::new(100.0, 42.0))).clicked() { self.save_setup_step(step - 1, false); }
-                    let enabled = !self.setup_busy && valid;
-                    if ui.add_enabled(enabled, primary(if step == 3 { "Open Kitlane" } else { "Continue" }, p, enabled)).clicked() { self.save_setup_step((step + 1).min(3), step == 3); }
-                    if self.setup_busy { theme::activity(ui); ui.label("Saving your choices…"); }
-                });
-                    });
-                });
+                }
             });
         });
+    }
+
+    fn setup_fields(&mut self, ui: &mut egui::Ui, step: u8, gap: f32, p: &Palette) {
+        match step {
+            0 => {
+                ui.label("Bring your installed apps into one library and see where they work across your devices.");
+                ui.add_space(gap);
+                theme::icon(ui, Icon::Shield, 28.0, p.info_text);
+                ui.label(RichText::new("Your library starts on this computer.").strong());
+                caption(
+                    ui,
+                    "Scanning reads installed-app metadata. Sharing requires optional pairing, explicit consent, and Sync now.",
+                    p,
+                );
+            }
+            1 => {
+                ui.horizontal_wrapped(|ui| {
+                    for (dark, label) in [(false, "Light"), (true, "Dark")] {
+                        if theme::choice(ui, self.dark == dark, label).clicked() {
+                            self.dark = dark;
+                            theme::apply(ui.ctx(), dark);
+                        }
+                    }
+                });
+                ui.add_space(gap);
+                if theme::toggle(ui, &mut self.settings.reduced_motion, "Reduced motion").changed()
+                {
+                    theme::motion(ui.ctx(), self.settings.reduced_motion);
+                }
+                caption(ui, "You can change appearance later in Settings.", p);
+            }
+            2 => {
+                let label = ui.label("Device name");
+                theme::input(
+                    ui,
+                    &mut self.setup_name,
+                    "For example, Studio workstation",
+                    false,
+                    128,
+                )
+                .labelled_by(label.id);
+                ui.add_space(gap);
+                theme::toggle(
+                    ui,
+                    &mut self.settings.scan_on_startup,
+                    "Scan installed apps now and on future launches",
+                );
+                caption(
+                    ui,
+                    "Turn this off to scan manually from Library. Scanning reads app metadata.",
+                    p,
+                );
+            }
+            _ => {
+                ui.add(egui::Label::new(RichText::new(self.setup_name.trim()).strong()).truncate())
+                    .on_hover_text(self.setup_name.trim());
+                let appearance = if self.dark { "Dark" } else { "Light" };
+                let scan = if self.settings.scan_on_startup {
+                    "Scan on launch"
+                } else {
+                    "Manual scans"
+                };
+                caption(ui, format!("{appearance} appearance · {scan}"), p);
+                ui.add_space(gap);
+                theme::toggle(
+                    ui,
+                    &mut self.setup_pair,
+                    "Open Devices to pair another computer after setup",
+                );
+                caption(
+                    ui,
+                    "Pair with a short code under the same Google account. Your inventory stays on this computer during setup.",
+                    p,
+                );
+            }
+        }
     }
 
     fn navigation(&mut self, ui: &mut egui::Ui, compact: bool) {
@@ -187,10 +296,14 @@ impl KitlaneApp {
             (Page::Settings, "Settings", Icon::Settings),
         ] {
             let selected = self.page == page;
-            let button = egui::Button::image_and_text(
-                theme::icon_image(icon, 18.0, if selected { p.info_text } else { p.muted }),
-                RichText::new(label).color(if selected { p.info_text } else { p.text }),
-            )
+            let icon = theme::icon_image(icon, 18.0, if selected { p.info_text } else { p.muted });
+            let text = RichText::new(label).color(if selected { p.info_text } else { p.text });
+            let button = if compact {
+                egui::Button::image_and_text(icon, text)
+            } else {
+                egui::Button::new((icon, text, egui::Atom::grow()))
+            }
+            .selected(selected)
             .fill(if selected {
                 p.selected
             } else {
@@ -263,18 +376,14 @@ impl KitlaneApp {
                 });
         } else {
             egui::Panel::left("navigation")
-                .exact_size(216.0)
+                .exact_size(184.0)
                 .resizable(false)
                 .frame(
                     Frame::new()
                         .fill(p.surface)
-                        .inner_margin(Margin::symmetric(20, 28)),
+                        .inner_margin(Margin::symmetric(14, 20)),
                 )
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Workspace").size(16.0).strong());
-                    ui.add_space(40.0);
-                    caption(ui, "EXPLORE", p);
-                    ui.add_space(12.0);
                     self.navigation(ui, false);
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                         caption(ui, format!("Kitlane  ·  {}", env!("CARGO_PKG_VERSION")), p);
@@ -331,6 +440,7 @@ impl KitlaneApp {
                         egui::ScrollArea::vertical()
                             .animated(!self.settings.reduced_motion)
                             .id_salt("settings-page")
+                            .auto_shrink([false, false])
                             .show(ui, |ui| self.settings_view(ui))
                             .inner
                     }
@@ -349,19 +459,10 @@ impl KitlaneApp {
         }
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                if !compact {
-                    caption(ui, "YOUR WORKSPACE", p);
-                }
                 if short {
-                    ui.label(RichText::new("Your library").size(22.0).strong());
+                    ui.label(RichText::new("Library").size(22.0).strong());
                 } else {
-                    ui.heading("Your library");
-                }
-                if !compact {
-                    ui.label(
-                        RichText::new("Your tools. One place to keep them together.")
-                            .color(p.muted),
-                    );
+                    ui.heading("Library");
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -387,7 +488,7 @@ impl KitlaneApp {
                 }
             });
         });
-        ui.add_space(if compact { 8.0 } else { 28.0 });
+        ui.add_space(if compact { 8.0 } else { 16.0 });
         let count = self
             .snapshot
             .as_ref()
@@ -428,74 +529,80 @@ impl KitlaneApp {
                 ui.add_space(8.0);
             }
         } else {
-            card(p).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    Frame::new()
-                        .fill(p.selected)
-                        .corner_radius(10)
-                        .inner_margin(12)
-                        .show(ui, |ui| {
-                            theme::icon(ui, Icon::Monitor, 26.0, p.info_text);
-                        });
-                    ui.add_space(8.0);
-                    ui.vertical(|ui| {
-                        let reserve = if ui.available_width() > 500.0 {
-                            280.0
-                        } else {
-                            120.0
-                        };
-                        ui.set_max_width((ui.available_width() - reserve).max(80.0));
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    self.device
-                                        .as_ref()
-                                        .map_or("This computer", |device| &device.name),
+            card(p)
+                .inner_margin(Margin::symmetric(16, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        Frame::new()
+                            .fill(p.selected)
+                            .corner_radius(10)
+                            .inner_margin(8)
+                            .show(ui, |ui| {
+                                theme::icon(ui, Icon::Monitor, 22.0, p.info_text);
+                            });
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            let reserve = if ui.available_width() > 500.0 {
+                                280.0
+                            } else {
+                                120.0
+                            };
+                            ui.set_max_width((ui.available_width() - reserve).max(80.0));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        self.device
+                                            .as_ref()
+                                            .map_or("This computer", |device| &device.name),
+                                    )
+                                    .size(16.0)
+                                    .strong(),
                                 )
-                                .size(16.0)
-                                .strong(),
-                            )
-                            .truncate(),
-                        );
-                        caption(
-                            ui,
-                            self.device.as_ref().map_or(
-                                "Reading your local setup…".to_owned(),
-                                |device| {
-                                    format!("{} · {}", device.platform.label(), device.architecture)
-                                },
-                            ),
-                            p,
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(96.0, 60.0),
-                            egui::Layout::top_down(egui::Align::RIGHT),
-                            |ui| {
-                                ui.set_min_size(Vec2::new(96.0, 60.0));
-                                ui.label(RichText::new(count.to_string()).size(26.0).strong());
-                                caption(ui, "installed apps", p);
-                            },
-                        );
-                        if ui.available_width() > 100.0 {
-                            ui.add_space(24.0);
+                                .truncate(),
+                            );
+                            caption(
+                                ui,
+                                self.device.as_ref().map_or(
+                                    "Reading your local setup…".to_owned(),
+                                    |device| {
+                                        format!(
+                                            "{} · {}",
+                                            device.platform.label(),
+                                            device.architecture
+                                        )
+                                    },
+                                ),
+                                p,
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.set_min_width(ui.available_width());
                             ui.allocate_ui_with_layout(
-                                Vec2::new(110.0, 60.0),
+                                Vec2::new(96.0, 44.0),
                                 egui::Layout::top_down(egui::Align::RIGHT),
                                 |ui| {
-                                    ui.set_min_size(Vec2::new(110.0, 60.0));
-                                    ui.label(RichText::new(known.to_string()).size(26.0).strong());
-                                    caption(ui, "catalog matches", p);
+                                    ui.label(RichText::new(count.to_string()).size(20.0).strong());
+                                    caption(ui, "installed apps", p);
                                 },
                             );
-                        }
+                            if ui.available_width() > 100.0 {
+                                ui.add_space(24.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(110.0, 44.0),
+                                    egui::Layout::top_down(egui::Align::RIGHT),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(known.to_string()).size(20.0).strong(),
+                                        );
+                                        caption(ui, "catalog matches", p);
+                                    },
+                                );
+                            }
+                        });
                     });
                 });
-            });
-            ui.add_space(24.0);
+            ui.add_space(16.0);
         }
         ui.horizontal(|ui| {
             // Floating page scrollbars overlap content at the trailing edge.
@@ -578,257 +685,241 @@ impl KitlaneApp {
             return;
         };
         if self.rows.is_empty() {
+            let filtered = !snapshot.apps.is_empty() || !self.query.is_empty();
             self.empty_library(
                 ui,
                 p,
-                if self.query.is_empty() {
-                    "No applications found"
-                } else {
+                if filtered {
                     "No matching applications"
-                },
-                if self.query.is_empty() {
-                    "Check scan coverage below, then refresh to try again."
                 } else {
-                    "Try a different app name or publisher."
+                    "No applications found"
+                },
+                if filtered {
+                    "Change your search or select a different filter."
+                } else {
+                    "Check scan coverage below, then refresh to try again."
                 },
             );
         } else {
-            let row_width = ui.available_width().max(740.0);
+            let narrow_table = ui.available_width() < 730.0;
             let content_offset = ui.cursor().top() - ui.max_rect().top();
             let height = (height - content_offset - 20.0).max(120.0);
             Frame::new()
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0, p.border))
                 .corner_radius(12)
-                .inner_margin(Margin::symmetric(16, 0))
+                .inner_margin(Margin::symmetric(if narrow_table { 8 } else { 16 }, 0))
                 .show(ui, |ui| {
                     ui.style_mut().spacing.scroll = egui::style::ScrollStyle::solid();
-                    egui::ScrollArea::horizontal()
-                        .animated(!self.settings.reduced_motion)
-                        .id_salt("library-horizontal")
-                        .scroll_bar_visibility(if row_width > ui.available_width() + 32.0 {
-                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible
-                        } else {
-                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-                        })
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.set_width(row_width - 32.0);
-                            egui_extras::TableBuilder::new(ui)
-                                .id_salt("library-table")
-                                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                                .column(egui_extras::Column::remainder().clip(true))
-                                .column(egui_extras::Column::exact(84.0).clip(true))
-                                .columns(egui_extras::Column::exact(90.0).clip(true), 3)
-                                .max_scroll_height(height)
-                                .auto_shrink([false, false])
-                                .header(
-                                    if short {
-                                        22.0
-                                    } else if compact {
-                                        28.0
-                                    } else {
-                                        44.0
-                                    },
-                                    |mut row| {
-                                        for label in
-                                            ["APPLICATION", "VERSION", "WINDOWS", "MACOS", "LINUX"]
-                                        {
-                                            row.col(|ui| {
-                                                ui.label(
-                                                    RichText::new(label).size(10.0).color(p.muted),
-                                                );
-                                            });
-                                        }
-                                    },
-                                )
-                                .body(|body| {
-                                    body.rows(
-                                        if compact { 60.0 } else { 72.0 },
-                                        self.rows.len(),
-                                        |mut row| {
-                                            let index = self.rows[row.index()];
-                                            let app = &snapshot.apps[index];
-                                            row.col(|ui| {
-                                                logos::show(
-                                                    ui,
-                                                    app,
-                                                    self.matches.get(index),
-                                                    p,
-                                                    self.local_icons.get(&app.id),
-                                                );
-                                                ui.allocate_ui_with_layout(
-                                                Vec2::new(ui.available_width(), 42.0),
-                                                egui::Layout::top_down(egui::Align::LEFT),
-                                                |ui| {
-                                                    ui.set_min_height(42.0);
-                                                    let response = ui
-                                                        .add(
-                                                            egui::Label::new(
-                                                                RichText::new(&app.name)
-                                                                    .size(14.0)
-                                                                    .strong(),
-                                                            )
-                                                            .truncate()
-                                                            .sense(egui::Sense::click()),
-                                                        )
-                                                        .on_hover_text(format!(
-                                                            "{} · Click for app details",
-                                                            app.name
-                                                        ));
-                                                    response.widget_info(|| {
-                                                        egui::WidgetInfo::labeled(
-                                                            egui::WidgetType::Button,
-                                                            true,
-                                                            format!(
-                                                                "Show details for {}",
-                                                                app.name
-                                                            ),
-                                                        )
-                                                    });
-                                                    theme::feedback(ui, &response);
-                                                    if response.clicked() {
-                                                        self.selected_app =
-                                                            if self.selected_app.as_deref()
-                                                                == Some(&app.id)
-                                                            {
-                                                                None
-                                                            } else {
-                                                                Some(app.id.clone())
-                                                            };
-                                                    }
-                                                    let scope = match app.scope {
-                                                        InstallScope::User => "User",
-                                                        InstallScope::Machine => "Machine",
-                                                        InstallScope::Unknown => "Unknown scope",
-                                                    };
-                                                    let source = match app.source {
-                                                        InventorySource::WindowsRegistry => {
-                                                            format!(
-                                                                "{} · {scope}",
-                                                                app.publisher
-                                                                    .as_deref()
-                                                                    .unwrap_or("Publisher unknown")
-                                                            )
-                                                        }
-                                                        InventorySource::MacosBundle => format!(
-                                                            "macOS bundle · {scope} · {}",
-                                                            app.native_id
-                                                                .as_deref()
-                                                                .unwrap_or("Unknown bundle ID")
-                                                        ),
-                                                        InventorySource::Flatpak => format!(
-                                                            "Flatpak · {scope} · {} (unverified)",
-                                                            app.origin
-                                                                .as_deref()
-                                                                .unwrap_or("Unknown origin")
-                                                        ),
-                                                        InventorySource::WindowsMsix => format!(
-                                                            "Store / MSIX · {scope} · {}",
-                                                            app.publisher
-                                                                .as_deref()
-                                                                .unwrap_or("Publisher unknown")
-                                                        ),
-                                                        InventorySource::Manual => format!(
-                                                            "Manual · {scope} · {}",
-                                                            app.publisher
-                                                                .as_deref()
-                                                                .unwrap_or("Publisher unknown")
-                                                        ),
-                                                    };
-                                                    ui.add(
+                    if narrow_table {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                    }
+                    let table = egui_extras::TableBuilder::new(ui)
+                        .id_salt(("library-table", narrow_table))
+                        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                        .column(egui_extras::Column::remainder().clip(true));
+                    let table = if narrow_table {
+                        table
+                    } else {
+                        table.column(egui_extras::Column::exact(84.0).clip(true))
+                    };
+                    table
+                        .columns(
+                            egui_extras::Column::exact(if narrow_table { 66.0 } else { 90.0 })
+                                .clip(true),
+                            3,
+                        )
+                        .striped(true)
+                        .max_scroll_height(height)
+                        .auto_shrink([false, false])
+                        .header(
+                            if short {
+                                22.0
+                            } else if compact {
+                                28.0
+                            } else {
+                                44.0
+                            },
+                            |mut row| {
+                                let columns: &[&str] = if narrow_table {
+                                    &["Application", "Windows", "macOS", "Linux"]
+                                } else {
+                                    &["Application", "Version", "Windows", "macOS", "Linux"]
+                                };
+                                for &label in columns {
+                                    row.col(|ui| {
+                                        ui.label(
+                                            RichText::new(label).size(12.0).strong().color(p.muted),
+                                        );
+                                    });
+                                }
+                            },
+                        )
+                        .body(|body| {
+                            body.rows(
+                                if compact { 54.0 } else { 60.0 },
+                                self.rows.len(),
+                                |mut row| {
+                                    let index = self.rows[row.index()];
+                                    let app = &snapshot.apps[index];
+                                    row.col(|ui| {
+                                        logos::show(
+                                            ui,
+                                            app,
+                                            self.matches.get(index),
+                                            p,
+                                            self.local_icons.get(&app.id),
+                                        );
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(ui.available_width(), 42.0),
+                                            egui::Layout::top_down(egui::Align::LEFT),
+                                            |ui| {
+                                                ui.set_min_height(42.0);
+                                                let response = ui
+                                                    .add(
                                                         egui::Label::new(
-                                                            RichText::new(&source)
-                                                                .size(11.0)
-                                                                .color(p.muted),
+                                                            RichText::new(&app.name)
+                                                                .size(14.0)
+                                                                .strong(),
                                                         )
-                                                        .truncate(),
+                                                        .truncate()
+                                                        .sense(egui::Sense::click()),
                                                     )
                                                     .on_hover_text(format!(
-                                                        "{source}\nObserved identifier: {}",
+                                                        "{} · Click for app details",
+                                                        app.name
+                                                    ));
+                                                response.widget_info(|| {
+                                                    egui::WidgetInfo::labeled(
+                                                        egui::WidgetType::Button,
+                                                        true,
+                                                        format!("Show details for {}", app.name),
+                                                    )
+                                                });
+                                                theme::feedback(ui, &response);
+                                                if response.clicked() {
+                                                    self.selected_app =
+                                                        if self.selected_app.as_deref()
+                                                            == Some(&app.id)
+                                                        {
+                                                            None
+                                                        } else {
+                                                            Some(app.id.clone())
+                                                        };
+                                                }
+                                                let scope = match app.scope {
+                                                    InstallScope::User => "User",
+                                                    InstallScope::Machine => "Machine",
+                                                    InstallScope::Unknown => "Unknown scope",
+                                                };
+                                                let source = match app.source {
+                                                    InventorySource::WindowsRegistry => {
+                                                        format!(
+                                                            "{} · {scope}",
+                                                            app.publisher
+                                                                .as_deref()
+                                                                .unwrap_or("Publisher unknown")
+                                                        )
+                                                    }
+                                                    InventorySource::MacosBundle => format!(
+                                                        "macOS bundle · {scope} · {}",
                                                         app.native_id
                                                             .as_deref()
-                                                            .unwrap_or("Unknown")
-                                                    ));
-                                                },
-                                            );
-                                            });
-                                            row.col(|ui| {
+                                                            .unwrap_or("Unknown bundle ID")
+                                                    ),
+                                                    InventorySource::Flatpak => format!(
+                                                        "Flatpak · {scope} · {} (unverified)",
+                                                        app.origin
+                                                            .as_deref()
+                                                            .unwrap_or("Unknown origin")
+                                                    ),
+                                                    InventorySource::WindowsMsix => format!(
+                                                        "Store / MSIX · {scope} · {}",
+                                                        app.publisher
+                                                            .as_deref()
+                                                            .unwrap_or("Publisher unknown")
+                                                    ),
+                                                    InventorySource::Manual => format!(
+                                                        "Manual · {scope} · {}",
+                                                        app.publisher
+                                                            .as_deref()
+                                                            .unwrap_or("Publisher unknown")
+                                                    ),
+                                                };
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(
-                                                            app.version
-                                                                .as_deref()
-                                                                .unwrap_or("Unknown"),
-                                                        )
-                                                        .size(12.0)
-                                                        .color(p.muted),
+                                                        RichText::new(&source)
+                                                            .size(11.0)
+                                                            .color(p.muted),
                                                     )
                                                     .truncate(),
                                                 )
-                                                .on_hover_text(
-                                                    app.version
-                                                        .as_deref()
-                                                        .unwrap_or("Version unknown"),
-                                                );
-                                            });
-                                            for platform in [
-                                                Platform::Windows,
-                                                Platform::Macos,
-                                                Platform::Linux,
-                                            ] {
-                                                row.col(|ui| {
-                                                    if let Some(MatchOutcome::Matched(product)) =
-                                                        self.matches.get(index)
-                                                    {
-                                                        let support = product.support(platform);
-                                                        let color = if support.availability
-                                                            == Availability::Available
-                                                        {
-                                                            p.success_text
-                                                        } else {
-                                                            p.muted
-                                                        };
-                                                        if let Some(evidence) =
-                                                            support.evidence.first()
-                                                        {
-                                                            ui.add(
-                                                                egui::Hyperlink::from_label_and_url(
-                                                                    RichText::new(
-                                                                        support
-                                                                            .availability
-                                                                            .label(),
-                                                                    )
-                                                                    .size(11.0)
-                                                                    .color(color),
-                                                                    &evidence.url,
-                                                                ),
-                                                            )
-                                                            .on_hover_text(
-                                                                &support.compatibility_note,
-                                                            );
-                                                        } else {
-                                                            ui.label(
-                                                                RichText::new("Unknown")
-                                                                    .size(11.0)
-                                                                    .color(p.muted),
-                                                            );
-                                                        }
-                                                    } else {
-                                                        ui.label(
-                                                            RichText::new("Unknown")
-                                                                .size(11.0)
-                                                                .color(p.muted),
-                                                        )
-                                                        .on_hover_text(
-                                                            "No catalog metadata association.",
-                                                        );
-                                                    }
-                                                });
+                                                .on_hover_text(format!(
+                                                    "{source}\nObserved identifier: {}",
+                                                    app.native_id.as_deref().unwrap_or("Unknown")
+                                                ));
+                                            },
+                                        );
+                                    });
+                                    if !narrow_table {
+                                        row.col(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(
+                                                        app.version.as_deref().unwrap_or("Unknown"),
+                                                    )
+                                                    .size(12.0)
+                                                    .color(p.muted),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(
+                                                app.version.as_deref().unwrap_or("Version unknown"),
+                                            );
+                                        });
+                                    }
+                                    for platform in
+                                        [Platform::Windows, Platform::Macos, Platform::Linux]
+                                    {
+                                        row.col(|ui| {
+                                            if let Some(MatchOutcome::Matched(product)) =
+                                                self.matches.get(index)
+                                            {
+                                                let support = product.support(platform);
+                                                let color = if support.availability
+                                                    == Availability::Available
+                                                {
+                                                    p.success_text
+                                                } else {
+                                                    p.muted
+                                                };
+                                                if let Some(evidence) = support.evidence.first() {
+                                                    ui.add(egui::Hyperlink::from_label_and_url(
+                                                        RichText::new(support.availability.label())
+                                                            .size(11.0)
+                                                            .color(color),
+                                                        &evidence.url,
+                                                    ))
+                                                    .on_hover_text(&support.compatibility_note);
+                                                } else {
+                                                    ui.label(
+                                                        RichText::new("Unknown")
+                                                            .size(11.0)
+                                                            .color(p.muted),
+                                                    );
+                                                }
+                                            } else {
+                                                ui.label(
+                                                    RichText::new("Unknown")
+                                                        .size(11.0)
+                                                        .color(p.muted),
+                                                )
+                                                .on_hover_text("No catalog metadata association.");
                                             }
-                                        },
-                                    )
-                                });
+                                        });
+                                    }
+                                },
+                            )
                         });
                 });
         }
@@ -856,39 +947,12 @@ impl KitlaneApp {
 
     fn settings_view(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(self.dark);
-        caption(ui, "YOUR WORKSPACE", p);
-        ui.heading("Make it yours");
-        if let Some(account) = self.account.clone() {
-            ui.add_space(20.0);
-            card(p).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("Google account").size(18.0));
-                ui.label(&account.email);
-                caption(ui, "Pair computers signed in to this account.", p);
-                ui.add_space(12.0);
-                if ui
-                    .add_enabled(self.worker.is_some(), egui::Button::new("Sign out"))
-                    .clicked()
-                    && let Some(worker) = &self.worker
-                {
-                    match worker.try_send(Command::SignOut) {
-                        Ok(()) => {
-                            self.clear_account();
-                            self.auth_busy = true;
-                        }
-                        Err(_) => self.error = Some("Sign-out could not start. Try again.".into()),
-                    }
-                }
-            });
-            ui.add_space(16.0);
-        }
-        ui.label(RichText::new("A few preferences for a calmer workspace.").color(p.muted));
-        ui.add_space(24.0);
+        ui.set_max_width(ui.available_width().min(840.0));
+        ui.heading("Settings");
+        ui.add_space(8.0);
         card(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("Appearance").size(18.0));
-            caption(ui, "Choose how Kitlane looks on this computer.", p);
-            ui.add_space(16.0);
+            ui.label(RichText::new("Appearance").size(18.0).strong());
             ui.horizontal_wrapped(|ui| {
                 for (dark, label) in [(false, "Light"), (true, "Dark")] {
                     let selected = self.dark == dark;
@@ -903,23 +967,28 @@ impl KitlaneApp {
                     }
                 }
             });
-        });
-        ui.add_space(16.0);
-        card(p).show(ui, |ui| { ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| { theme::icon(ui, Icon::Shield, 24.0, p.info_text); ui.label(RichText::new("You're in control").size(18.0)); });
-            ui.add_space(8.0);
-            ui.label("Inventory sharing happens only when you choose Sync now. Device credentials stay in your operating system's credential store.");
+            let mut reduced = self.settings.reduced_motion;
+            if theme::toggle(ui, &mut reduced, "Reduced motion").changed() {
+                self.save_preferences(
+                    AppSettings {
+                        reduced_motion: reduced,
+                        ..self.settings.clone()
+                    },
+                    ui.ctx(),
+                );
+            }
+            caption(
+                ui,
+                "Use instant transitions and static loading indicators.",
+                p,
+            );
         });
         ui.add_space(16.0);
         card(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("Library preferences").size(18.0));
-            let mut reduced = self.settings.reduced_motion;
-            if theme::toggle(ui, &mut reduced, "Reduced motion").changed() { self.save_preferences(AppSettings { reduced_motion: reduced, ..self.settings.clone() }, ui.ctx()); }
-            caption(ui, "Use instant transitions and static loading indicators. Your choice is saved for this computer.", p);
+            ui.label(RichText::new("Library").size(18.0).strong());
             let mut scan = self.settings.scan_on_startup;
-            if theme::toggle(ui, &mut scan, "Scan installed apps on launch").changed()
-            {
+            if theme::toggle(ui, &mut scan, "Scan installed apps on launch").changed() {
                 let settings = AppSettings {
                     scan_on_startup: scan,
                     ..self.settings.clone()
@@ -946,5 +1015,27 @@ impl KitlaneApp {
         });
         self.automation_settings(ui);
         self.claude_settings(ui);
+        if let Some(account) = self.account.clone() {
+            ui.add_space(16.0);
+            card(p).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("Account and privacy").size(18.0).strong());
+                ui.label(&account.email);
+                caption(ui, "Pair computers signed in to this account. Inventory is shared only when you choose Sync now. Device credentials stay in your operating system's credential store.", p);
+                if ui
+                    .add_enabled(self.worker.is_some(), egui::Button::new("Sign out"))
+                    .clicked()
+                    && let Some(worker) = &self.worker
+                {
+                    match worker.try_send(Command::SignOut) {
+                        Ok(()) => {
+                            self.clear_account();
+                            self.auth_busy = true;
+                        }
+                        Err(_) => self.error = Some("Sign-out could not start. Try again.".into()),
+                    }
+                }
+            });
+        }
     }
 }

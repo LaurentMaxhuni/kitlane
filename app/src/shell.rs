@@ -1104,6 +1104,33 @@ mod tests {
     }
 
     #[test]
+    fn primary_content_and_actions_fit_at_the_minimum_window_size() {
+        for (page, state, label) in [
+            (0, "normal", "Linux"),
+            (1, "empty", "Connect a device"),
+            (3, "normal", "Continue"),
+            (4, "normal", "Continue"),
+            (4, "normal", "Light"),
+            (5, "normal", "Continue"),
+            (5, "normal", "Device name"),
+            (6, "normal", "Open Kitlane"),
+            (6, "normal", "Studio workstation"),
+            (11, "normal", "Continue with Google"),
+            (12, "normal", "Open Claude settings"),
+        ] {
+            for dark in [false, true] {
+                let mut app = KitlaneApp::preview(page, dark, state);
+                let text = rendered_text(&egui::Context::default(), &mut app, 480.0, 360.0);
+                assert!(
+                    text.iter()
+                        .any(|(text, rect, clip)| text == label && clip.contains_rect(*rect)),
+                    "Preview {page}: {label} is clipped at 480 × 360, dark={dark}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn keyboard_navigation_and_appearance_work_without_a_worker() {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);

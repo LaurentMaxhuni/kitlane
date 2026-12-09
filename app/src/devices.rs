@@ -1,7 +1,7 @@
 use super::view::{caption, card};
 use super::*;
 use crate::theme::{self, Icon};
-use egui::{RichText, Vec2};
+use egui::RichText;
 use kitlane_core::{
     catalog::{InstallTarget, PackageManager},
     installs::{self, InstallOutcome, PackageDetails},
@@ -198,21 +198,22 @@ pub(super) fn sync_age(scanned_at: u64) -> String {
 impl KitlaneApp {
     pub(super) fn devices_view(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(self.dark);
-        caption(ui, "YOUR WORKSPACE", p);
-        ui.heading("Connected devices");
+        ui.heading("Devices");
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Your paired computers, all in one place.").color(p.muted));
-            if !self.paired_devices.is_empty() {
-                if ui.button("Connect a device").clicked() {
-                    self.open_pairing();
-                }
-                if ui.button("Sync libraries").clicked() {
-                    self.pairing = Some(PairingStep::Done);
-                }
+            let connect = ui.add(
+                egui::Button::image_and_text(
+                    theme::icon_image(Icon::Plus, 16.0, p.action_text),
+                    RichText::new("Connect a device").color(p.action_text),
+                )
+                .fill(p.action),
+            );
+            theme::feedback(ui, &connect);
+            if connect.clicked() {
+                self.open_pairing();
             }
-        });
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
+            if !self.paired_devices.is_empty() && ui.button("Sync libraries").clicked() {
+                self.pairing = Some(PairingStep::Done);
+            }
             if ui
                 .add_enabled(
                     !self.sync.busy && self.worker.is_some(),
@@ -230,44 +231,16 @@ impl KitlaneApp {
         if let Some(message) = &self.sync.message {
             ui.add(egui::Label::new(message).wrap());
         }
-        ui.add_space(24.0);
+        ui.add_space(12.0);
         if self.paired_devices.is_empty() {
             if self.sync.busy {
                 return;
             }
-            let height = (ui.ctx().content_rect().height() - 230.0).max(280.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), height),
-                egui::Layout::top_down(egui::Align::Center),
-                |ui| {
-                    ui.add_space((height / 2.0 - 120.0).max(8.0));
-                    theme::icon(ui, Icon::Devices, 48.0, p.info_text);
-                    ui.add_space(18.0);
-                    ui.label(
-                        RichText::new("Your workspace can go further")
-                            .size(22.0)
-                            .strong(),
-                    );
-                    caption(
-                        ui,
-                        "Connect another computer signed in to your Google account.",
-                        p,
-                    );
-                    ui.add_space(18.0);
-                    let response = ui.add(
-                        egui::Button::image_and_text(
-                            theme::icon_image(Icon::Plus, 16.0, p.action_text),
-                            RichText::new("Connect a device").color(p.action_text),
-                        )
-                        .fill(p.action)
-                        .min_size(Vec2::new(170.0, 42.0)),
-                    );
-                    theme::feedback(ui, &response);
-                    if response.clicked() {
-                        self.open_pairing();
-                    }
-                },
-            );
+            card(p).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("No connected devices yet").size(18.0).strong());
+                caption(ui, "Sign in with the same Google account on your other computer, then connect it with a short code.", p);
+            });
             return;
         }
         caption(

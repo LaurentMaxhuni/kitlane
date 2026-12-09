@@ -286,6 +286,7 @@ pub(super) struct ClaudeUi {
     key_input: String,
     message: Option<String>,
     checking: bool,
+    open_key_settings: bool,
     pub(super) store: MatchStore,
     matches: BTreeMap<MatchKey, MatchState>,
     match_target: Option<Platform>,
@@ -776,7 +777,10 @@ impl KitlaneApp {
         ui.add_space(16.0);
         card(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.heading("Claude (Anthropic)");
+            let heading = ui.label(RichText::new("Claude (Anthropic)").size(18.0).strong());
+            if std::mem::take(&mut self.claude.open_key_settings) {
+                heading.scroll_to_me_animation(Some(egui::Align::Min), egui::style::ScrollAnimation::none());
+            }
             caption(ui, "Powers AI-suggested matches for unknown apps and the Assistant. Requests run only when you ask.", p);
             ui.label(match self.claude.configured {
                 Some(true) => "API key available",
@@ -828,16 +832,26 @@ impl KitlaneApp {
 
     pub(super) fn assistant_view(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(self.dark);
-        caption(ui, "YOUR WORKSPACE", p);
         ui.heading("Assistant");
-        ui.label(RichText::new("Ask about apps across your devices. Claude reads your inventory through read-only tools and can only propose installs.").color(p.muted));
-        ui.add_space(16.0);
+        caption(
+            ui,
+            "Ask Claude about apps across your devices. It reads your inventory and can suggest installs.",
+            p,
+        );
+        ui.add_space(8.0);
         if self.claude.configured != Some(true) {
             card(p).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("Add an Anthropic API key to start").size(18.0));
-                caption(ui, "The Assistant uses Claude. Save a key in Settings; it stays in your OS credential store.", p);
-                if ui.button("Open Settings").clicked() {
+                ui.label(RichText::new("Connect Claude").size(18.0).strong());
+                caption(
+                    ui,
+                    "Your Anthropic API key stays in your operating system’s credential store.",
+                    p,
+                );
+                let configure = ui.add(primary("Open Claude settings", p, true));
+                theme::feedback(ui, &configure);
+                if configure.clicked() {
+                    self.claude.open_key_settings = true;
                     self.page = Page::Settings;
                 }
             });
