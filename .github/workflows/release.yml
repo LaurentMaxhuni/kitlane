@@ -25,7 +25,7 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, platform: Windows-x64 }
-          - { os: macos-14, platform: macOS-arm64 }
+          - { os: macos-15, platform: macOS-arm64 }
           - { os: macos-15-intel, platform: macOS-x64 }
           - { os: ubuntu-22.04, platform: Linux-x64 }
           - { os: ubuntu-24.04-arm, platform: Linux-arm64 }
@@ -164,3 +164,13 @@ jobs:
           test "$(wc -l < SHA256SUMS.txt)" -eq "${#expected[@]}"
           sha256sum -c SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" "${expected[@]}" SHA256SUMS.txt update-preview-v1.json --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "Kitlane $GITHUB_REF_NAME preview" --notes-file ../app/installer/RELEASE-NOTES.md
+
+  verify-windows-upgrade:
+    needs: publish
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Upgrade v0.2.0 from the published preview feed
+        shell: pwsh
+        run: ./app/installer/test-self-update.ps1 -Version ($env:GITHUB_REF_NAME.TrimStart('v'))

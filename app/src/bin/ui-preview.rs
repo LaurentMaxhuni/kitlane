@@ -37,7 +37,7 @@ mod preview {
         time::{Duration, Instant},
     };
 
-    const USAGE: &str = "ui-preview --page library|devices|settings|welcome|appearance|setup-device|setup-review|pair-service|pair-consent|pair-review|pair-done|sign-in|assistant --theme light|dark --state normal|empty|loading|error|long|reduced|details|automation|alternatives|generated --width 480..4096 --height 360..2160 --output ABSOLUTE.png";
+    const USAGE: &str = "ui-preview --page library|devices|settings|welcome|appearance|setup-device|setup-review|pair-service|pair-consent|pair-review|pair-done|sign-in|assistant --theme light|dark --state normal|empty|loading|error|long|reduced|details|automation|alternatives|generated|ai-settings|filtered --width 480..4096 --height 360..2160 --output ABSOLUTE.png";
     const TIMEOUT: Duration = Duration::from_secs(15);
 
     #[derive(Debug, PartialEq)]
@@ -112,9 +112,11 @@ mod preview {
                     | "automation"
                     | "alternatives"
                     | "generated"
+                    | "ai-settings"
+                    | "filtered"
             ) {
                 return Err(
-                    "State must be normal, empty, loading, error, long, reduced, details, automation, alternatives, or generated".into(),
+                    "State must be normal, empty, loading, error, long, reduced, details, automation, alternatives, generated, ai-settings, or filtered".into(),
                 );
             }
             let dimension = |value: OsString, name: &str, min: u32, max: u32| {
@@ -282,7 +284,15 @@ mod preview {
         fn accepts_every_page_theme_and_state() {
             for (page, index) in [("library", 0), ("devices", 1), ("settings", 2)] {
                 for theme in ["light", "dark"] {
-                    for state in ["normal", "empty", "loading", "error", "long"] {
+                    for state in [
+                        "normal",
+                        "empty",
+                        "loading",
+                        "error",
+                        "long",
+                        "ai-settings",
+                        "filtered",
+                    ] {
                         let mut args = args();
                         args[1] = page.into();
                         args[3] = theme.into();

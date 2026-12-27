@@ -75,7 +75,10 @@ Filename: "{app}\kitlane.exe"; Description: "Launch Kitlane and set up your work
 [Code]
 function RestartMaintenanceRequested: Boolean;
 begin
-  Result := ExpandConstant('{param:RESTARTMAINTENANCE|0}') = '1';
+  { v0.2.0 launches the verified staged installer without the restart flag. }
+  Result := (ExpandConstant('{param:RESTARTMAINTENANCE|0}') = '1') or
+    (WizardSilent and (CompareText(ExpandConstant('{srcexe}'),
+      ExpandConstant('{localappdata}\Kitlane\Kitlane-verified-setup.exe')) = 0));
 end;
 
 [Messages]

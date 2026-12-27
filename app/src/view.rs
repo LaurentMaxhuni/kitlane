@@ -622,16 +622,36 @@ impl KitlaneApp {
                     .show(ui, |ui| {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             theme::icon(ui, Icon::Search, 18.0, p.muted);
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.query)
-                                        .frame(Frame::NONE)
-                                        .desired_width(ui.available_width())
-                                        .hint_text("Search apps or publishers"),
-                                )
-                                .changed()
-                            {
+                            let reserve = if self.query.is_empty() { 0.0 } else { 72.0 };
+                            let response = ui.add(
+                                egui::TextEdit::singleline(&mut self.query)
+                                    .frame(Frame::NONE)
+                                    .desired_width((ui.available_width() - reserve).max(60.0))
+                                    .hint_text("Search apps or publishers"),
+                            );
+                            if response.changed() {
                                 self.filter_rows();
+                            }
+                            if !self.query.is_empty()
+                                && ui
+                                    .add(
+                                        egui::Button::new("Clear")
+                                            .small()
+                                            .min_size(Vec2::new(60.0, 24.0)),
+                                    )
+                                    .clicked()
+                            {
+                                self.query.clear();
+                                self.filter_rows();
+                                response.request_focus();
+                            }
+                            if response.has_focus() {
+                                ui.painter().rect_stroke(
+                                    ui.max_rect().expand2(Vec2::new(12.0, 4.0)),
+                                    8,
+                                    Stroke::new(2.0, p.focus),
+                                    egui::StrokeKind::Inside,
+                                );
                             }
                         });
                     });
@@ -652,10 +672,6 @@ impl KitlaneApp {
                     self.filter_rows();
                 }
             }
-            if !self.query.is_empty() && ui.button("Clear search").clicked() {
-                self.query.clear();
-                self.filter_rows();
-            }
         });
         ui.add_space(if compact { 8.0 } else { 12.0 });
         self.library_details(ui);
@@ -668,7 +684,7 @@ impl KitlaneApp {
             ui.add_space(8.0);
         }
         let Some(snapshot) = &self.snapshot else {
-            self.empty_library(
+            if self.empty_library(
                 ui,
                 p,
                 if self.scanning {
@@ -681,23 +697,27 @@ impl KitlaneApp {
                 } else {
                     "Refresh your library to see the applications on this computer."
                 },
-            );
+            ) {
+                self.query.clear();
+                self.library_filter = LibraryFilter::All;
+                self.filter_rows();
+            }
             return;
         };
+        let mut reset_filters = false;
         if self.rows.is_empty() {
-            let filtered = !snapshot.apps.is_empty() || !self.query.is_empty();
-            self.empty_library(
+            reset_filters = self.empty_library(
                 ui,
                 p,
-                if filtered {
-                    "No matching applications"
-                } else {
+                if self.query.trim().is_empty() && self.library_filter == LibraryFilter::All {
                     "No applications found"
-                },
-                if filtered {
-                    "Change your search or select a different filter."
                 } else {
+                    "No matching applications"
+                },
+                if self.query.trim().is_empty() && self.library_filter == LibraryFilter::All {
                     "Check scan coverage below, then refresh to try again."
+                } else {
+                    "Try another search or reset your filters to see all apps."
                 },
             );
         } else {
@@ -929,9 +949,15 @@ impl KitlaneApp {
             caption(ui, "Exact package identifiers cross-reference apps across OSes. Catalog snapshots work offline; missing or ambiguous metadata stays unknown. Community packaging does not establish official vendor support or verify the installed binary.", p);
             for warning in &snapshot.warnings { caption(ui, warning, p); }
         });
+        if reset_filters {
+            self.query.clear();
+            self.library_filter = LibraryFilter::All;
+            self.filter_rows();
+        }
     }
 
-    fn empty_library(&self, ui: &mut egui::Ui, p: &Palette, heading: &str, detail: &str) {
+    fn empty_library(&self, ui: &mut egui::Ui, p: &Palette, heading: &str, detail: &str) -> bool {
+        let mut reset = false;
         card(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_min_height(180.0);
@@ -941,8 +967,12 @@ impl KitlaneApp {
                 ui.add_space(12.0);
                 ui.label(RichText::new(heading).size(18.0));
                 ui.label(RichText::new(detail).color(p.muted));
+                if !self.query.is_empty() || self.library_filter != LibraryFilter::All {
+                    reset = ui.button("Reset filters").clicked();
+                }
             });
         });
+        reset
     }
 
     fn settings_view(&mut self, ui: &mut egui::Ui) {
@@ -1002,6 +1032,8 @@ impl KitlaneApp {
                     }
                 }
             }
+            caption(ui, "Read installed apps when Kitlane opens. You can also refresh from Library at any time.", p);
+            ui.add_space(12.0);
             if ui
                 .add_enabled(
                     !self.setup_busy && self.device.is_some(),
@@ -1020,7 +1052,7 @@ impl KitlaneApp {
             card(p).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(RichText::new("Account and privacy").size(18.0).strong());
-                ui.label(&account.email);
+                ui.add(egui::Label::new(&account.email).wrap());
                 caption(ui, "Pair computers signed in to this account. Inventory is shared only when you choose Sync now. Device credentials stay in your operating system's credential store.", p);
                 if ui
                     .add_enabled(self.worker.is_some(), egui::Button::new("Sign out"))
