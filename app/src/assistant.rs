@@ -275,7 +275,6 @@ struct Chat {
     usage: Usage,
     input: String,
     error: Option<String>,
-    preview: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -1052,24 +1051,15 @@ impl KitlaneApp {
             ui.label("  •  Catalog product ids and compatibility status, plus your messages");
             ui.add_space(6.0);
             ui.label("Never sent: install paths, registry keys, bundle or native ids, package origins, icons, app or device identifiers, or account details.");
-            let key = format!(
-                "{}:{}:{}",
-                context.local.scanned_at_unix_secs,
-                context.peers.len(),
-                context.peers.iter().map(|s| s.apps.len()).sum::<usize>()
-            );
             egui::CollapsingHeader::new("Preview the exact data Claude can request").show(ui, |ui| {
-                if self.claude.chat.preview.as_ref().is_none_or(|(k, _)| *k != key) {
-                    let text = serde_json::to_string_pretty(&context.consent_preview()).unwrap_or_default();
-                    self.claude.chat.preview = Some((key.clone(), text));
-                }
+                // Built from the current context while open, never cached, so it always
+                // matches what the tools would return.
+                let text = serde_json::to_string_pretty(&context.consent_preview()).unwrap_or_default();
                 egui::ScrollArea::vertical()
                     .animated(!self.settings.reduced_motion)
                     .max_height(240.0)
                     .show(ui, |ui| {
-                        if let Some((_, text)) = &self.claude.chat.preview {
-                            ui.add(egui::Label::new(RichText::new(text).monospace().size(11.0)).wrap());
-                        }
+                        ui.add(egui::Label::new(RichText::new(text).monospace().size(11.0)).wrap());
                     });
             });
             ui.add_space(8.0);

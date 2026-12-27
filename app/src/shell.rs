@@ -1438,4 +1438,25 @@ mod tests {
             "Detail labels stay on one line"
         );
     }
+
+    #[test]
+    fn consent_preview_follows_peer_changes_that_keep_the_app_count() {
+        let ctx = egui::Context::default();
+        let mut app = KitlaneApp::preview(12, false, "reduced");
+        app.claude.configured = Some(true);
+        let mut peer = app.snapshot.clone().unwrap();
+        peer.device.id = kitlane_core::new_device_id();
+        peer.apps[0].name = "Before refresh".into();
+        app.peers.push(peer);
+        click(&ctx, &mut app, "Preview the exact data Claude can request");
+        let contains = |app: &mut KitlaneApp, name: &str| {
+            rendered_text(&ctx, app, 1000.0, 1600.0)
+                .iter()
+                .any(|(text, _, _)| text.contains(name))
+        };
+        assert!(contains(&mut app, "Before refresh"));
+        app.peers[0].apps[0].name = "After refresh".into();
+        assert!(contains(&mut app, "After refresh"));
+        assert!(!contains(&mut app, "Before refresh"));
+    }
 }

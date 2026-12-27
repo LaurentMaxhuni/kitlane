@@ -659,10 +659,7 @@ pub(crate) mod windows {
 
     pub(crate) fn command(path: &Path, args: &[String]) -> Command {
         let mut command = Command::new(path);
-        command
-            .env_remove("TYPESAFE_API_KEY")
-            .env_remove("KITLANE_TYPESAFE_API_KEY")
-            .env_remove("KITLANE_UPDATE_SIGNING_KEY");
+        crate::agent::remove_credentials(&mut command);
         command
             .args(args)
             .stdin(Stdio::null())
@@ -963,6 +960,19 @@ pub(crate) mod windows {
     mod tests {
         use super::*;
         use std::io::Write;
+
+        #[test]
+        fn winget_never_inherits_credentials() {
+            let command = command(Path::new("winget.exe"), &[]);
+            for name in crate::agent::CREDENTIAL_ENV {
+                assert!(
+                    command
+                        .get_envs()
+                        .any(|(key, value)| key == name && value.is_none()),
+                    "{name} must be removed"
+                );
+            }
+        }
 
         #[test]
         fn package_discovery_rejects_user_alias_and_publisher_architecture_confusion() {

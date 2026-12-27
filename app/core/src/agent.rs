@@ -16,13 +16,20 @@ pub const AGENT_FILE: &str = if cfg!(windows) {
     "kitlane-agent"
 };
 
-/// Credentials the agent must never inherit from the UI process.
+/// Credentials no child process may inherit: the agent, package managers or installers.
 pub const CREDENTIAL_ENV: [&str; 4] = [
     "TYPESAFE_API_KEY",
     "KITLANE_TYPESAFE_API_KEY",
     "ANTHROPIC_API_KEY",
     "KITLANE_UPDATE_SIGNING_KEY",
 ];
+
+/// Keeps every known credential out of a child process.
+pub fn remove_credentials(command: &mut Command) {
+    for name in CREDENTIAL_ENV {
+        command.env_remove(name);
+    }
+}
 
 /// Shown when the agent is absent, e.g. a development `cargo run` that did not build it.
 pub const MISSING: &str = "Background agent kitlane-agent is missing beside this Kitlane executable. Reinstall Kitlane, or for a development build run `cargo build --bin kitlane-agent`.";
@@ -105,9 +112,7 @@ pub fn sibling(exe: &Path) -> Result<PathBuf, String> {
 /// The detached `--background` launch used for explicit requests on every platform.
 pub fn background_command(agent: &Path) -> Command {
     let mut command = Command::new(agent);
-    for name in CREDENTIAL_ENV {
-        command.env_remove(name);
-    }
+    remove_credentials(&mut command);
     command
         .arg("--background")
         .stdin(Stdio::null())
