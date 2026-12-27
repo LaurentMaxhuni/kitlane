@@ -110,6 +110,8 @@ pub struct KitlaneApp {
     /// Devices-page navigation target set by `open_proposal`.
     proposal_focus: Option<kitlane_core::assistant::ProposalFocus>,
     proposal_scrolled: bool,
+    /// Device whose removal awaits confirmation.
+    removing_device: Option<String>,
 }
 
 impl KitlaneApp {
@@ -242,6 +244,7 @@ impl KitlaneApp {
             app.peers.push(peer);
             app.rebuild_plans();
             if state == "details" {
+                app.removing_device = Some(peer_id.clone());
                 app.proposal_focus = app
                     .plans
                     .iter()
@@ -268,6 +271,9 @@ impl KitlaneApp {
         }
         if matches!(state, "automation" | "alternatives") {
             app.features.focus_preview = true;
+        }
+        if matches!(state, "alternatives" | "ai-settings") {
+            app.features.configured = true;
         }
         if state == "ai-settings" {
             app.features.focus_ai_settings = true;
@@ -401,6 +407,11 @@ impl KitlaneApp {
                     self.send_sync(Command::RefreshDevices);
                     if self.settings.onboarding_completed && self.settings.scan_on_startup {
                         self.scan();
+                    }
+                }
+                Event::Reconnected => {
+                    if !self.sync.busy {
+                        self.send_sync(Command::RefreshDevices);
                     }
                 }
                 Event::SignedOut(message) => {
@@ -567,10 +578,12 @@ mod tests {
         crate::theme::apply(ctx, app.dark);
         egui_extras::install_image_loaders(ctx);
         let mut text = Vec::new();
+        // egui's clock must never run backwards when a test renders one context repeatedly.
+        let start = ctx.input(|input| input.time);
         for frame in 0..3 {
             let mut output = ctx.run_ui(
                 egui::RawInput {
-                    time: Some(frame as f64),
+                    time: Some(start + 1.0 + frame as f64),
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
                         egui::vec2(width, height),
@@ -625,6 +638,7 @@ mod tests {
     fn compact_navigation_keeps_all_pages_on_one_row() {
         for dark in [false, true] {
             let mut app = KitlaneApp::preview(0, dark, "normal");
+            app.claude.configured = Some(true);
             let text = rendered_text(&egui::Context::default(), &mut app, 480.0, 360.0);
             let top = |label: &str| {
                 text.iter()
@@ -1145,6 +1159,7 @@ mod tests {
         crate::theme::apply(&ctx, false);
         egui_extras::install_image_loaders(&ctx);
         let mut app = KitlaneApp::preview(0, false, "normal");
+        app.claude.configured = Some(true);
         let mut time = 0.0;
         let mut press = |app: &mut KitlaneApp, key: Option<egui::Key>| {
             time += 1.0;
@@ -1211,5 +1226,108 @@ mod tests {
         app.query.clear();
         app.filter_rows();
         assert_eq!(app.rows, [0, 1]);
+    }
+
+    fn shows(text: &[(String, egui::Rect, egui::Rect)], wanted: &str) -> bool {
+        text.iter().any(|(text, _, _)| text == wanted)
+    }
+
+    fn click(ctx: &egui::Context, app: &mut KitlaneApp, label: &str) {
+        let position = rendered_text(ctx, app, 1000.0, 1600.0)
+            .into_iter()
+            .find(|(text, _, _)| text == label)
+            .unwrap_or_else(|| panic!("{label} is not shown"))
+            .1
+            .center();
+        let start = ctx.input(|input| input.time);
+        for (time, pressed) in [(start + 1.0, true), (start + 1.1, false)] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 1600.0),
+                    )),
+                    events: vec![
+                        egui::Event::PointerMoved(position),
+                        egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| app.content(ui),
+            );
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn reconnecting_reloads_devices_and_keeps_the_workspace_open() {
+        let ctx = egui::Context::default();
+        let (worker, commands, events) = worker::test_worker();
+        let mut app = KitlaneApp::preview(1, false, "normal");
+        app.worker = Some(worker);
+        events.send(Event::SyncFailed("Offline".into())).unwrap();
+        events.send(Event::Reconnected).unwrap();
+        app.receive_events(&ctx);
+        assert!(matches!(commands.try_recv(), Ok(Command::RefreshDevices)));
+        assert!(app.account.is_some() && !app.peers.is_empty());
+    }
+
+    #[test]
+    fn removing_a_device_needs_confirmation_and_can_be_cancelled() {
+        let ctx = egui::Context::default();
+        let (worker, commands, _events) = worker::test_worker();
+        let mut app = KitlaneApp::preview(1, false, "reduced");
+        app.worker = Some(worker);
+        let id = app.paired_devices[0].id.clone();
+        click(&ctx, &mut app, "Remove device");
+        assert!(commands.try_recv().is_err(), "asks before removing");
+        click(&ctx, &mut app, "Keep device");
+        assert!(app.removing_device.is_none());
+        click(&ctx, &mut app, "Remove device");
+        click(&ctx, &mut app, "Yes, remove");
+        assert!(
+            matches!(commands.try_recv(), Ok(Command::RemoveDevice { id: sent }) if sent == id)
+        );
+        assert!(app.removing_device.is_none());
+    }
+
+    #[test]
+    fn ai_features_stay_hidden_until_a_key_is_added() {
+        let ctx = egui::Context::default();
+        let unmatched = |app: &mut KitlaneApp| {
+            app.matches = vec![
+                MatchOutcome::Unknown(
+                    kitlane_core::catalog::UnknownReason::UnrecognizedMetadata
+                );
+                app.matches.len()
+            ];
+        };
+        let mut app = KitlaneApp::preview(0, false, "details");
+        unmatched(&mut app);
+        let text = rendered_text(&ctx, &mut app, 1000.0, 3000.0);
+        for hidden in ["Assistant", "Find an alternative", "Identify this app"] {
+            assert!(!shows(&text, hidden), "{hidden}");
+        }
+        app.features.configured = true;
+        app.claude.configured = Some(true);
+        let text = rendered_text(&ctx, &mut app, 1000.0, 3000.0);
+        for shown in ["Assistant", "Find an alternative", "Identify this app"] {
+            assert!(shows(&text, shown), "{shown}");
+        }
+        app.page = Page::Settings;
+        app.features.configured = false;
+        app.claude.configured = Some(false);
+        let text = rendered_text(&ctx, &mut app, 1000.0, 3000.0);
+        assert!(shows(&text, "Optional AI features"));
+        assert!(!shows(&text, "Claude (Anthropic)"));
+        click(&ctx, &mut app, "Add an API key");
+        let text = rendered_text(&ctx, &mut app, 1000.0, 3000.0);
+        assert!(shows(&text, "Claude (Anthropic)") && shows(&text, "AI recommendations"));
     }
 }

@@ -43,6 +43,16 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl Error {
+    /// The service could not be reached or answered abnormally. The saved login may still be
+    /// good, so these never sign the user out.
+    pub fn is_temporary(self) -> bool {
+        matches!(
+            self,
+            Self::Network | Self::RateLimited | Self::InvalidResponse
+        )
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -244,7 +254,15 @@ impl Client {
                 self.vault.delete(&self.key).map_err(|_| Error::Vault)?;
                 Ok(None)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                // Keep the login for a later retry, but force a refresh before any use.
+                self.credentials = e.is_temporary().then(|| {
+                    let mut unverified = credentials;
+                    unverified.expires_at = 0;
+                    unverified
+                });
+                Err(e)
+            }
         }
     }
     fn ensure(&mut self) -> Result<(), Error> {
@@ -260,7 +278,9 @@ impl Client {
                     return Err(Error::Unauthorized);
                 }
                 Err(error) => {
-                    self.credentials = None;
+                    if !error.is_temporary() {
+                        self.credentials = None;
+                    }
                     return Err(error);
                 }
             }
@@ -293,6 +313,23 @@ impl Client {
     }
     pub fn maintain_session(&mut self) -> Result<(), Error> {
         self.ensure()
+    }
+    /// Account of the current or saved login, even while the service is unreachable.
+    pub fn account(&self) -> Option<Account> {
+        self.credentials.as_ref().map(|c| c.account.clone())
+    }
+    /// Unpairs one device from this computer and returns the remaining devices.
+    pub fn remove_device(&mut self, id: &str) -> Result<Vec<DeviceInfo>, Error> {
+        let target = DeviceInfo {
+            id: id.into(),
+            ..self.device.clone()
+        };
+        if id == self.device.id || target.validate().is_err() {
+            return Err(Error::InvalidResponse);
+        }
+        self.ensure()?;
+        self.request(Method::DELETE, &format!("/v2/devices/{id}"), None, true)?;
+        self.devices()
     }
     pub fn session_valid(&self) -> bool {
         self.credentials

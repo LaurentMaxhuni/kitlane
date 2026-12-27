@@ -16,6 +16,8 @@ If the agent is absent, for example in a development `cargo run` that did not bu
 
 On Windows, opt-in policies register only `KitlaneMaintenance` under the current user's Run key. Disabling all policies removes that value; pending explicit requests finish, and idle disabled agents exit.
 
+Opening a release build of Kitlane also starts the agent when an opt-in policy is enabled, so updates resume even if Windows did not start it at login. Debug builds never do this. Kitlane does not change the Windows startup switch: if you turned Kitlane off there, Settings says so. The **Background updates** status in Settings comes from the agent lock, so it shows whether the agent is running now.
+
 On macOS and Linux there is no login start: no LaunchAgent, no systemd unit and no autostart entry. Automatic update policies and scheduled checks are Windows-only. Explicit requests such as a confirmed [install from a compatibility proposal](installs.md) start the agent on demand. It exits once no requests or active jobs remain. The idle decision and the release of the agent lock happen under the state lock, so a request queued at that moment either keeps the agent running or is picked up by a freshly started agent.
 
 ## Locks and state

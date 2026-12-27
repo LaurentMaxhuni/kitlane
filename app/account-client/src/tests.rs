@@ -516,3 +516,96 @@ fn installation_proof_survives_account_signout_and_metadata_update_uses_authenti
     handle.join().unwrap();
     assert_eq!(client.device.name, changed.name);
 }
+
+fn valid_credentials(client: &Client) -> Credentials {
+    Credentials {
+        access_token: "a".repeat(43),
+        refresh_token: "b".repeat(43),
+        device_id: client.device.id.clone(),
+        account: Account {
+            account_id: kitlane_core::new_device_id(),
+            email: "test@example.com".into(),
+            name: "Test".into(),
+        },
+        expires_at: now() + 900,
+    }
+}
+
+#[test]
+fn failed_refresh_keeps_the_saved_login_and_recovers_when_the_service_returns() {
+    for outage in [
+        "503 Service Unavailable",
+        "429 Too Many Requests",
+        "302 Found",
+    ] {
+        let vault = Arc::new(MemoryVault::default());
+        let mut client =
+            Client::with_vault("https://account.example", &device(), vault.clone()).unwrap();
+        let credentials = valid_credentials(&client);
+        let body = serde_json::to_string(&credentials).unwrap();
+        client.accept(credentials).unwrap();
+        // A new process starts with only the saved login.
+        client.credentials = None;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        client.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let handle =
+            thread::spawn(move || serve(listener, vec![(outage, String::new()), ("200 OK", body)]));
+        let error = client.restore().unwrap_err();
+        assert!(error.is_temporary(), "{outage}: {error:?}");
+        assert_eq!(client.account().unwrap().email, "test@example.com");
+        assert!(
+            !client.session_valid(),
+            "an unverified login is not a session"
+        );
+        assert!(vault.get(&client.key).unwrap().is_some());
+        client.maintain_session().unwrap();
+        assert!(client.session_valid());
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn only_connection_problems_are_temporary() {
+    for error in [Error::Network, Error::RateLimited, Error::InvalidResponse] {
+        assert!(error.is_temporary(), "{error:?}");
+    }
+    for error in [
+        Error::Configuration,
+        Error::Unauthorized,
+        Error::Vault,
+        Error::InvalidCode,
+        Error::Cancelled,
+        Error::DeviceOwnership,
+    ] {
+        assert!(!error.is_temporary(), "{error:?}");
+    }
+}
+
+#[test]
+fn removing_a_device_unpairs_only_that_device_and_returns_the_rest() {
+    let mut client = Client::with_vault(
+        "https://account.example",
+        &device(),
+        Arc::new(MemoryVault::default()),
+    )
+    .unwrap();
+    client.accept(valid_credentials(&client)).unwrap();
+    assert!(matches!(
+        client.remove_device("../account"),
+        Err(Error::InvalidResponse)
+    ));
+    let (removed, kept) = (device(), device());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    client.endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let body = serde_json::json!({"devices": [kept]}).to_string();
+    let handle = thread::spawn(move || {
+        serve(
+            listener,
+            vec![("200 OK", r#"{"ok":true}"#.into()), ("200 OK", body)],
+        )
+    });
+    assert_eq!(client.remove_device(&removed.id).unwrap(), vec![kept]);
+    let requests = handle.join().unwrap();
+    assert!(requests[0].starts_with(&format!("DELETE /v2/devices/{} ", removed.id)));
+    assert!(requests[1].starts_with("GET /v2/devices "));
+}

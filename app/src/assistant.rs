@@ -282,11 +282,11 @@ struct Chat {
 pub(super) struct ClaudeUi {
     worker: Option<ClaudeWorker>,
     /// `None` until the worker reports; `Some(false)` means no usable key.
-    configured: Option<bool>,
+    pub(super) configured: Option<bool>,
     key_input: String,
     message: Option<String>,
     checking: bool,
-    open_key_settings: bool,
+    pub(super) open_key_settings: bool,
     pub(super) store: MatchStore,
     matches: BTreeMap<MatchKey, MatchState>,
     match_target: Option<Platform>,
@@ -553,8 +553,9 @@ pub(super) fn match_control(
         return;
     }
     match claude.matches.get(&key) {
+        None if claude.configured != Some(true) => {}
         None => {
-            let ready = claude.configured == Some(true) && claude.worker.is_some();
+            let ready = claude.worker.is_some();
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(ready, egui::Button::new("Find a match with AI"))
@@ -562,9 +563,6 @@ pub(super) fn match_control(
                     && claude.send(ClaudeCommand::Match(subject.clone()))
                 {
                     claude.matches.insert(key.clone(), MatchState::Busy);
-                }
-                if claude.configured != Some(true) {
-                    caption(ui, "Add an Anthropic API key in Settings to enable.", p);
                 }
             });
             caption(
@@ -709,6 +707,7 @@ pub(super) fn plan_entry_ai(
             });
         }
         [] => {}
+        _ if claude.configured != Some(true) => {}
         _ => caption(
             ui,
             "Several apps on that device share this name, so AI matching is unavailable.",
@@ -737,6 +736,12 @@ impl KitlaneApp {
         if index
             .and_then(|i| self.matches.get(i))
             .is_none_or(|m| matches!(m, MatchOutcome::Matched(_)))
+        {
+            return;
+        }
+        // Without a key only an earlier decision is worth showing.
+        if self.claude.configured != Some(true)
+            && self.claude.store.decision(&device.id, app).is_none()
         {
             return;
         }

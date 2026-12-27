@@ -40,7 +40,11 @@ enum FeatureCommand {
 }
 
 enum FeatureEvent {
-    State(MaintenanceState, bool),
+    State(
+        MaintenanceState,
+        bool,
+        crate::maintenance_agent::AgentHealth,
+    ),
     Suggestions(String, Result<Vec<Suggestion>, String>),
     Error(String),
 }
@@ -66,6 +70,9 @@ impl FeatureWorker {
         let (sender, events) = mpsc::channel();
         let handle = std::thread::spawn(move || {
             let ai = crate::ai_client::Client::new().map(std::sync::Arc::new);
+            if let Err(error) = crate::maintenance_agent::start_on_launch() {
+                let _ = sender.send(FeatureEvent::Error(error));
+            }
             while let Ok(command) = receiver.recv() {
                 if let FeatureCommand::Suggest {
                     app,
@@ -169,16 +176,17 @@ impl FeatureWorker {
                     }
                     crate::maintenance_agent::load()
                 })();
+                let health = crate::maintenance_agent::health();
                 let event = match result {
                     Ok(state) => match ai
                         .as_ref()
                         .map_err(ToString::to_string)
                         .and_then(|client| client.configured().map_err(|e| e.to_string()))
                     {
-                        Ok(configured) => FeatureEvent::State(state, configured),
+                        Ok(configured) => FeatureEvent::State(state, configured, health),
                         Err(error) => {
                             let _ = sender.send(FeatureEvent::Error(error));
-                            FeatureEvent::State(state, false)
+                            FeatureEvent::State(state, false, health)
                         }
                     },
                     Err(error) => FeatureEvent::Error(error),
@@ -201,7 +209,8 @@ impl FeatureWorker {
 pub(super) struct Features {
     worker: Option<FeatureWorker>,
     pub(super) state: MaintenanceState,
-    configured: bool,
+    health: crate::maintenance_agent::AgentHealth,
+    pub(super) configured: bool,
     key_input: String,
     consent: bool,
     preferences: Preferences,
@@ -264,7 +273,8 @@ impl Features {
             .and_then(|worker| worker.events.try_recv().ok())
         {
             match event {
-                FeatureEvent::State(state, configured) => {
+                FeatureEvent::State(state, configured, health) => {
+                    self.health = health;
                     if self.initialized
                         && state.jobs.iter().any(|job| {
                             matches!(
@@ -386,7 +396,7 @@ impl KitlaneApp {
                 self.features.send(FeatureCommand::Queue(MaintenanceAction::CheckPrograms));
             }
             if selected_count == 0 { caption(ui, "Select at least one app above to enable background updates.", p); }
-            caption(ui, format!("Background updates: {}", self.features.state.agent_status), p);
+            caption(ui, format!("Background updates: {}", crate::maintenance_agent::describe(&self.features.state, self.features.health)), p);
             ui.add_space(8.0);
             ui.collapsing("Update activity", |ui| {
                 if self.features.state.jobs.is_empty() { ui.label("No update jobs yet."); }
@@ -406,6 +416,35 @@ impl KitlaneApp {
                 }
             });
         });
+        if let Some(message) = &self.features.message {
+            ui.add_space(8.0);
+            caption(ui, message, p);
+        }
+    }
+
+    /// AI needs the user's own paid provider keys, so it stays out of the way until one exists.
+    pub(super) fn ai_settings(&mut self, ui: &mut egui::Ui) {
+        if self.features.configured || self.claude.configured == Some(true) {
+            self.recommendation_settings(ui);
+            self.claude_settings(ui);
+            return;
+        }
+        let p = theme::palette(self.dark);
+        let open = self.features.focus_ai_settings || self.claude.open_key_settings;
+        ui.add_space(16.0);
+        card(p).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Optional AI features").size(18.0).strong());
+            caption(ui, "Kitlane works without these. They need your own Anthropic or TypeSafe API key, and the provider may charge you for using it.", p);
+            egui::CollapsingHeader::new("Add an API key").open(open.then_some(true)).show_unindented(ui, |ui| {
+                self.recommendation_settings(ui);
+                self.claude_settings(ui);
+            });
+        });
+    }
+
+    fn recommendation_settings(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(self.dark);
         ui.add_space(16.0);
         if std::mem::take(&mut self.features.focus_ai_settings) {
             ui.scroll_to_cursor(Some(egui::Align::Min));
@@ -428,13 +467,12 @@ impl KitlaneApp {
             });
             caption(ui, "Saved keys stay in your operating system's credential store. A key supplied by your environment remains available after Forget.", p);
         });
-        if let Some(message) = &self.features.message {
-            ui.add_space(8.0);
-            caption(ui, message, p);
-        }
     }
 
     pub(super) fn suggestions_view(&mut self, ui: &mut egui::Ui, app: &InstalledApp) {
+        if !self.features.configured {
+            return;
+        }
         let p = theme::palette(self.dark);
         ui.add_space(12.0);
         #[cfg(debug_assertions)]
@@ -468,13 +506,7 @@ impl KitlaneApp {
             if changed || platform != original_platform { self.features.suggestions.clear(); self.features.suggestion_for = None; }
             ui.add_space(8.0);
             theme::toggle(ui, &mut self.features.consent, "Send this app and my requirements to TypeSafe for comparison");
-            if !self.features.configured {
-                caption(ui, "Add a TypeSafe API key to enable comparisons.", p);
-                if ui.button("Open AI settings").clicked() {
-                    self.features.focus_ai_settings = true;
-                    self.page = Page::Settings;
-                }
-            } else if !self.features.consent {
+            if !self.features.consent {
                 caption(ui, "Allow sharing above to enable this comparison.", p);
             }
             let can_compare = self.features.worker.is_some() && self.features.configured && self.features.consent && !self.features.ai_busy;

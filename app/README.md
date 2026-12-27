@@ -8,21 +8,20 @@ Package matching uses bundled 2026-11-28 snapshots: 16,545 WinGet packages, 6,93
 
 Version 0.2.0 adds [AI alternatives](docs/ai-suggestions.md) and opt-in [Windows program updates](docs/program-updates.md). Configure a TypeSafe key in Settings or provide `TYPESAFE_API_KEY`, then open an app's details to compare alternatives. Only the selected app and relevant facts are sent after explicit consent. Choosing a recommendation saves a preference; it does not install software. Select individual programs in Settings for background WinGet updates. The [maintenance agent](docs/maintenance-agent.md) continues after the UI closes and records outcomes/recovery state. [Kitlane self-updates](docs/self-updates.md) require a provisioned signing trust root and signed published releases; the bundled public key is pinned, and remote updates become available after a signed release is published. Cross-device counterparts are never installed automatically; see [explicit installs from proposals](docs/installs.md).
 
-Optional [Claude features](docs/claude-ai.md) use your own Anthropic API key (saved in the OS credential store, or `ANTHROPIC_API_KEY`). **Find a match with AI** appears for apps the catalog cannot identify: Claude chooses among up to 20 locally retrieved catalog candidates, results below 0.75 confidence abstain, and an "AI-suggested match" changes a compatibility proposal only after you click Confirm match. The **Assistant** page answers questions such as "set up my new Mac like my PC" through read-only local tools after a per-session consent screen that shows exactly what can be sent (app names, publishers, versions, device names and OS; never paths or identifiers). It can only show proposal cards that link to the Devices page; it installs nothing.
+AI features stay hidden until you add a provider key under **Optional AI features** in Settings. Kitlane works fully without them. Optional [Claude features](docs/claude-ai.md) use your own Anthropic API key (saved in the OS credential store, or `ANTHROPIC_API_KEY`). **Find a match with AI** appears for apps the catalog cannot identify: Claude chooses among up to 20 locally retrieved catalog candidates, results below 0.75 confidence abstain, and an "AI-suggested match" changes a compatibility proposal only after you click Confirm match. The **Assistant** page answers questions such as "set up my new Mac like my PC" through read-only local tools after a per-session consent screen that shows exactly what can be sent (app names, publishers, versions, device names and OS; never paths or identifiers). It can only show proposal cards that link to the Devices page; it installs nothing.
 
 Registry size checks are not atomic: another local process can enlarge a value while it is read. See [scanner coverage and limits](docs/windows-inventory.md).
 
 Requires Rust 1.95 or newer and your platform's native linker (MSVC Build Tools on Windows). Linux builds also need D-Bus development libraries (`libdbus-1-dev` on Debian/Ubuntu); credential storage requires a running Secret Service and user session. Run from this folder:
 
 ```powershell
-$env:KITLANE_ACCOUNT_API = 'https://YOUR-DEPLOYED-ACCOUNT-API'
 cargo run
 cargo build --release --bin kitlane --bin kitlane-agent
 ```
 
 Explicit installs and updates run through `kitlane-agent`, which the UI looks for only beside its own executable. Run `cargo build --bin kitlane-agent` before `cargo run` to try them in a development build; otherwise Kitlane reports that the agent is missing and queues nothing.
 
-The API address is compiled into the desktop and must be an exact HTTPS origin. Missing configuration keeps the login gate closed with a setup message. See [account service setup](../services/account-api/README.md) and [native client](account-client/README.md). The development service and real Google sign-in have been verified; see [deployment evidence and remaining checks](docs/development-deployment.md). Public previews use that development API and shared development OAuth. Production requires separate Google OAuth configuration.
+Source builds use the same account service as the public downloads. To use your own, set `KITLANE_ACCOUNT_API` to its exact HTTPS origin before building; the address is compiled into the desktop, and an invalid one keeps the login gate closed with a setup message. See [account service setup](../services/account-api/README.md) and [native client](account-client/README.md). The development service and real Google sign-in have been verified; see [deployment evidence and remaining checks](docs/development-deployment.md). Public previews use that development API and shared development OAuth. Production requires separate Google OAuth configuration.
 
 Verify:
 

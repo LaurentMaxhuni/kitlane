@@ -154,6 +154,84 @@ pub fn ensure_running() -> Result<(), String> {
     }
     kitlane_core::agent::spawn(&agent?)
 }
+/// What the background agent is doing now, rather than what it last wrote down.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AgentHealth {
+    pub running: bool,
+    /// The user turned off Kitlane's entry in Windows startup settings.
+    pub startup_disabled: bool,
+}
+pub fn health() -> AgentHealth {
+    AgentHealth {
+        running: state_dir().is_ok_and(|dir| agent_running(&dir)),
+        startup_disabled: startup_disabled(),
+    }
+}
+#[cfg(windows)]
+fn startup_disabled() -> bool {
+    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run")
+        .and_then(|key| key.get_raw_value("KitlaneMaintenance"))
+        .is_ok_and(|value| startup_entry_disabled(&value.bytes))
+}
+#[cfg(not(windows))]
+fn startup_disabled() -> bool {
+    false
+}
+fn agent_running(dir: &Path) -> bool {
+    lock_file(dir, "kitlane-agent.lock")
+        .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+fn acquire_agent_lock(dir: &Path) -> Result<Option<File>, String> {
+    let daemon = lock_file(dir, "kitlane-agent.lock")?;
+    // The UI probes this lock briefly to show status; only a lasting holder is another agent.
+    for _ in 0..10 {
+        match daemon.try_lock() {
+            Ok(()) => return Ok(Some(daemon)),
+            Err(std::fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(format!("Cannot acquire agent lock: {e}")),
+        }
+    }
+    Ok(None)
+}
+/// Windows stores an odd first byte when the user disables a startup entry.
+fn startup_entry_disabled(value: &[u8]) -> bool {
+    value.first().is_some_and(|flag| flag & 1 == 1)
+}
+/// Opening a release build restarts automatic updates; debug builds never do.
+fn starts_on_launch(s: &MaintenanceState, release: bool) -> bool {
+    release && automatic(s)
+}
+pub fn start_on_launch() -> Result<(), String> {
+    if starts_on_launch(&load()?, !cfg!(debug_assertions)) {
+        ensure_running()?;
+    }
+    Ok(())
+}
+pub fn describe(s: &MaintenanceState, health: AgentHealth) -> String {
+    status_text(automatic(s), &s.agent_status, health)
+}
+fn status_text(automatic: bool, last_status: &str, health: AgentHealth) -> String {
+    const STARTUP: &str = "Kitlane is turned off in Windows startup settings, so updates only run after you open Kitlane. Turn it on in Windows Settings, Apps, Startup.";
+    if !automatic && !health.running {
+        return "Off".into();
+    }
+    let mut text = if health.running {
+        "Running".to_owned()
+    } else if ["Agent stopped:", "Startup"]
+        .iter()
+        .any(|problem| last_status.starts_with(problem))
+    {
+        format!("Not running. {last_status}")
+    } else {
+        "Not running. Reopen Kitlane to start it.".into()
+    };
+    if automatic && health.startup_disabled {
+        text = format!("{}. {STARTUP}", text.trim_end_matches('.'));
+    }
+    text
+}
 fn clean(value: impl AsRef<str>, max: usize) -> String {
     let result: String = value
         .as_ref()
@@ -604,12 +682,9 @@ fn install_interruption(
 }
 pub fn run() -> Result<(), String> {
     let dir = state_dir()?;
-    let daemon = lock_file(&dir, "kitlane-agent.lock")?;
-    match daemon.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
-        Err(e) => return Err(format!("Cannot acquire agent lock: {e}")),
-    }
+    let Some(daemon) = acquire_agent_lock(&dir)? else {
+        return Ok(());
+    };
     let store = MaintenanceStore::new(dir.clone());
     reconcile(&store)?;
     let mut worker: Option<Worker> = None;
@@ -1255,5 +1330,74 @@ mod tests {
         next.try_lock().unwrap();
         drop((agent, next));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("kitlane-{name}-{}", kitlane_core::new_device_id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[test]
+    fn agent_counts_as_running_only_while_it_holds_its_lock() {
+        let dir = scratch("health");
+        assert!(!agent_running(&dir));
+        let held = acquire_agent_lock(&dir).unwrap().unwrap();
+        assert!(agent_running(&dir));
+        drop(held);
+        assert!(!agent_running(&dir));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_status_check_never_makes_a_starting_agent_exit() {
+        let dir = scratch("probe");
+        let probe = lock_file(&dir, "kitlane-agent.lock").unwrap();
+        probe.lock().unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            drop(probe);
+        });
+        assert!(acquire_agent_lock(&dir).unwrap().is_some());
+        release.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn opening_kitlane_restarts_automatic_updates_only_for_release_builds() {
+        let mut state = MaintenanceState::default();
+        assert!(!starts_on_launch(&state, true), "updates are opt-in");
+        state.kitlane_auto_update = true;
+        assert_eq!(starts_on_launch(&state, true), cfg!(windows));
+        assert!(!starts_on_launch(&state, false));
+    }
+    #[test]
+    fn windows_startup_switch_is_recognised() {
+        assert!(startup_entry_disabled(&[3, 0, 0, 0, 1, 2]));
+        for enabled in [&[2, 0, 0, 0][..], &[6, 0, 0, 0], &[]] {
+            assert!(!startup_entry_disabled(enabled));
+        }
+    }
+    #[test]
+    fn status_reports_what_the_agent_is_really_doing() {
+        let health = |running, startup_disabled| AgentHealth {
+            running,
+            startup_disabled,
+        };
+        let text = |running, disabled| {
+            status_text(true, "Background agent ready", health(running, disabled))
+        };
+        assert_eq!(
+            status_text(false, "Background agent ready", health(false, false)),
+            "Off"
+        );
+        assert_eq!(text(true, false), "Running");
+        let blocked = text(true, true);
+        assert!(blocked.starts_with("Running") && blocked.contains("Windows startup"));
+        let stopped = text(false, true);
+        assert!(stopped.starts_with("Not running") && stopped.contains("Windows startup"));
+        assert!(!text(false, false).contains("ready"));
+        assert!(
+            status_text(true, "Agent stopped: disk full", health(false, false))
+                .contains("disk full")
+        );
     }
 }

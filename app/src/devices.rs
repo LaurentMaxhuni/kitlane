@@ -258,6 +258,8 @@ impl KitlaneApp {
         );
         ui.add_space(16.0);
         let mut requested = None;
+        let mut removing = self.removing_device.clone();
+        let mut confirmed = None;
         let local_manager = self.local_install_manager();
         for device in &self.paired_devices {
             let peer = self.peers.iter().find(|peer| peer.device.id == device.id);
@@ -313,8 +315,26 @@ impl KitlaneApp {
                         });
                     });
                 });}
+                ui.add_space(8.0);
+                if removing.as_ref() == Some(&device.id) {
+                    ui.add(egui::Label::new(format!("Remove {}? The two computers will stop sharing app lists. Installed apps stay, and you can pair again with a new code.", device.name)).wrap());
+                    ui.horizontal_wrapped(|ui| {
+                        let ready = !self.sync.busy && self.worker.is_some();
+                        if ui.add_enabled(ready, egui::Button::new(RichText::new("Yes, remove").color(p.danger_text))).clicked() {
+                            confirmed = Some(device.id.clone());
+                        }
+                        if ui.button("Keep device").clicked() { removing = None; }
+                    });
+                } else if ui.push_id(("remove", &device.id), |ui| ui.button("Remove device")).inner.clicked() {
+                    removing = Some(device.id.clone());
+                }
             });
             ui.add_space(16.0);
+        }
+        self.removing_device = removing;
+        if let Some(id) = confirmed {
+            self.removing_device = None;
+            self.send_sync(Command::RemoveDevice { id });
         }
         if let Some((product_id, name, target)) = requested {
             self.open_install(ui.ctx(), product_id, name, target);

@@ -1,4 +1,4 @@
-use kitlane_account_client::{Account, PairCode};
+use kitlane_account_client::{Account, Error, PairCode};
 use std::{
     path::PathBuf,
     sync::{
@@ -7,6 +7,7 @@ use std::{
         mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use kitlane_core::{
@@ -24,6 +25,7 @@ pub enum Command {
     GenerateCode,
     PairCode { code: zeroize::Zeroizing<String> },
     RefreshDevices,
+    RemoveDevice { id: String },
     Sync { snapshot: Box<InventorySnapshot> },
 }
 
@@ -44,6 +46,8 @@ pub enum Event {
     SetupFailed(String),
     AccountReady(Account),
     SignedOut(Option<String>),
+    /// The account service answers again after a failed connection.
+    Reconnected,
     CodeGenerated(PairCode),
     Devices(Vec<DeviceInfo>),
     Synced(Vec<InventorySnapshot>),
@@ -140,6 +144,87 @@ fn initialize() -> Result<(Store, DeviceInfo, AppSettings, Option<InventorySnaps
     Ok((store, device, settings, cached))
 }
 
+/// Account service used when a build does not set `KITLANE_ACCOUNT_API`.
+const DEFAULT_ACCOUNT_API: &str =
+    "https://br-damp-cell-batye88a-kitlane.compute.c-8.eu-central-1.aws.neon.tech";
+
+fn account_api(configured: Option<&'static str>) -> &'static str {
+    configured
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_ACCOUNT_API)
+}
+
+/// Pause between automatic reconnection attempts, so an outage never stalls other work.
+const RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Sign-in state. Only a rejected login ends it; connection problems are retried.
+#[derive(Default)]
+struct Session {
+    signed_in: bool,
+    offline: bool,
+    retry_at: Option<Instant>,
+}
+
+impl Session {
+    fn restored(
+        &mut self,
+        result: Result<Option<Account>, Error>,
+        saved: Option<Account>,
+    ) -> Event {
+        match result {
+            Ok(Some(account)) => self.accepted(account),
+            Ok(None) => Event::SignedOut(None),
+            Err(error) => match saved.filter(|_| error.is_temporary()) {
+                Some(account) => {
+                    let event = self.accepted(account);
+                    self.offline = true;
+                    self.retry_at = Some(Instant::now() + RETRY_DELAY);
+                    event
+                }
+                None => self.end(error),
+            },
+        }
+    }
+    fn accepted(&mut self, account: Account) -> Event {
+        *self = Self {
+            signed_in: true,
+            ..Self::default()
+        };
+        Event::AccountReady(account)
+    }
+    fn maintain(
+        &mut self,
+        now: Instant,
+        check: impl FnOnce() -> Result<(), Error>,
+    ) -> Option<Event> {
+        if !self.signed_in || self.retry_at.is_some_and(|at| now < at) {
+            return None;
+        }
+        self.retry_at = None;
+        match check() {
+            Ok(()) => std::mem::take(&mut self.offline).then_some(Event::Reconnected),
+            Err(error) if error.is_temporary() => {
+                self.offline = true;
+                self.retry_at = Some(now + RETRY_DELAY);
+                None
+            }
+            Err(error) => Some(self.end(error)),
+        }
+    }
+    fn end(&mut self, error: Error) -> Event {
+        *self = Self::default();
+        Event::SignedOut(Some(error.to_string()))
+    }
+    fn failed(&mut self, error: Error, session_valid: bool) -> Event {
+        if error == Error::Unauthorized || (!error.is_temporary() && !session_valid) {
+            self.end(error)
+        } else {
+            Event::SyncFailed(error.to_string())
+        }
+    }
+}
+
 pub fn start(ctx: eframe::egui::Context) -> Worker {
     let (command_sender, commands) = mpsc::sync_channel(4);
     let (events, event_receiver) = mpsc::channel();
@@ -175,36 +260,25 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
             emit(Event::IconsLoaded(icons));
         }
         let mut account_client = kitlane_account_client::Client::new(
-            option_env!("KITLANE_ACCOUNT_API").unwrap_or(""),
+            account_api(option_env!("KITLANE_ACCOUNT_API")),
             &device,
         );
-        let mut signed_in = false;
-        match account_client
+        let mut session = Session::default();
+        let restored = account_client
             .as_mut()
             .map_err(|e| *e)
-            .and_then(|client| client.restore())
-        {
-            Ok(Some(account)) => {
-                signed_in = true;
-                emit(Event::AccountReady(account));
-            }
-            Ok(None) => {
-                emit(Event::SignedOut(None));
-            }
-            Err(error) => {
-                emit(Event::SignedOut(Some(error.to_string())));
-            }
-        }
+            .and_then(|client| client.restore());
+        let saved = account_client.as_ref().ok().and_then(|c| c.account());
+        emit(session.restored(restored, saved));
         loop {
-            let received = commands.recv_timeout(std::time::Duration::from_secs(1));
-            if signed_in
-                && let Err(error) = account_client
+            let received = commands.recv_timeout(Duration::from_secs(1));
+            if let Some(event) = session.maintain(Instant::now(), || {
+                account_client
                     .as_mut()
                     .map_err(|e| *e)
                     .and_then(|client| client.maintain_session())
-            {
-                signed_in = false;
-                emit(Event::SignedOut(Some(error.to_string())));
+            }) {
+                emit(event);
             }
             let command = match received {
                 Ok(command) => command,
@@ -212,33 +286,35 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             match command {
-                Command::Scan if signed_in => match inventory::scan_with_icons(device.clone()) {
-                    Ok(local) => {
-                        let snapshot = local.snapshot;
-                        let mut icons = crate::shell::native_icons::from_cache(
-                            &snapshot,
-                            icon_directory.as_deref(),
-                        );
-                        icons.extend(crate::shell::native_icons::load(
-                            &local.icons,
-                            icon_directory.as_deref(),
-                        ));
-                        emit(Event::IconsLoaded(icons));
-                        if let Err(error) = store.save_snapshot(&snapshot) {
-                            emit(Event::StorageFailed(format!(
-                                "Inventory could not be saved: {error}"
-                            )));
+                Command::Scan if session.signed_in => {
+                    match inventory::scan_with_icons(device.clone()) {
+                        Ok(local) => {
+                            let snapshot = local.snapshot;
+                            let mut icons = crate::shell::native_icons::from_cache(
+                                &snapshot,
+                                icon_directory.as_deref(),
+                            );
+                            icons.extend(crate::shell::native_icons::load(
+                                &local.icons,
+                                icon_directory.as_deref(),
+                            ));
+                            emit(Event::IconsLoaded(icons));
+                            if let Err(error) = store.save_snapshot(&snapshot) {
+                                emit(Event::StorageFailed(format!(
+                                    "Inventory could not be saved: {error}"
+                                )));
+                            }
+                            if !emit(Event::Scanned(snapshot)) {
+                                return;
+                            }
                         }
-                        if !emit(Event::Scanned(snapshot)) {
-                            return;
+                        Err(error) => {
+                            if !emit(Event::ScanFailed(error.to_string())) {
+                                return;
+                            }
                         }
                     }
-                    Err(error) => {
-                        if !emit(Event::ScanFailed(error.to_string())) {
-                            return;
-                        }
-                    }
-                },
+                }
                 Command::Scan => {
                     emit(Event::ScanFailed(
                         "Sign in with Google before scanning.".into(),
@@ -264,15 +340,12 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
                                 && let Ok(client) = &mut account_client
                                 && let Err(error) = client.update_device(&device)
                             {
-                                if !client.session_valid() {
-                                    signed_in = false;
-                                    emit(Event::SignedOut(Some(error.to_string())));
-                                } else {
-                                    emit(Event::SyncFailed(format!(
-                                        "Name saved locally; cloud update failed. {}",
-                                        error
-                                    )));
-                                }
+                                emit(match session.failed(error, client.session_valid()) {
+                                    Event::SyncFailed(reason) => Event::SyncFailed(format!(
+                                        "Name saved locally; cloud update failed. {reason}"
+                                    )),
+                                    event => event,
+                                });
                             }
                             emit(Event::SetupSaved {
                                 device: device.clone(),
@@ -291,19 +364,13 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
                         .as_mut()
                         .map_err(|e| *e)
                         .and_then(|client| client.sign_in(&worker_cancel));
-                    match result {
-                        Ok(account) => {
-                            signed_in = true;
-                            emit(Event::AccountReady(account));
-                        }
-                        Err(e) => {
-                            signed_in = false;
-                            emit(Event::SignedOut(Some(e.to_string())));
-                        }
-                    }
+                    emit(match result {
+                        Ok(account) => session.accepted(account),
+                        Err(error) => session.end(error),
+                    });
                 }
                 Command::SignOut => {
-                    signed_in = false;
+                    session = Session::default();
                     let result = account_client
                         .as_mut()
                         .map_err(|e| *e)
@@ -312,7 +379,7 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
                 }
                 command => {
                     let result = (|| {
-                        if !signed_in {
+                        if !session.signed_in {
                             return Err(kitlane_account_client::Error::Unauthorized);
                         }
                         let client = account_client.as_mut().map_err(|e| *e)?;
@@ -322,6 +389,9 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
                             }
                             Command::PairCode { code } => {
                                 emit(Event::Devices(client.pair(&code)?));
+                            }
+                            Command::RemoveDevice { id } => {
+                                emit(Event::Devices(client.remove_device(&id)?));
                             }
                             Command::RefreshDevices => {
                                 emit(Event::Devices(client.devices()?));
@@ -334,16 +404,8 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
                         Ok(())
                     })();
                     if let Err(error) = result {
-                        if error == kitlane_account_client::Error::Unauthorized
-                            || account_client
-                                .as_ref()
-                                .is_ok_and(|client| !client.session_valid())
-                        {
-                            signed_in = false;
-                            emit(Event::SignedOut(Some(error.to_string())));
-                        } else {
-                            emit(Event::SyncFailed(error.to_string()));
-                        }
+                        let valid = account_client.as_ref().is_ok_and(|c| c.session_valid());
+                        emit(session.failed(error, valid));
                     }
                 }
             }
@@ -354,5 +416,101 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
         events: event_receiver,
         handle: Some(handle),
         cancel,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account() -> Account {
+        Account {
+            account_id: kitlane_core::new_device_id(),
+            email: "alex@example.com".into(),
+            name: "Alex".into(),
+        }
+    }
+
+    #[test]
+    fn source_builds_use_the_default_account_service() {
+        for missing in [None, Some(""), Some("  ")] {
+            assert_eq!(account_api(missing), DEFAULT_ACCOUNT_API);
+        }
+        assert_eq!(
+            account_api(Some("https://account.example")),
+            "https://account.example"
+        );
+        let release = include_str!("../../.github/workflows/release.yml");
+        assert!(
+            release.contains(&format!("KITLANE_ACCOUNT_API: {DEFAULT_ACCOUNT_API}")),
+            "source and release builds must share one service"
+        );
+    }
+
+    #[test]
+    fn starting_offline_opens_the_app_with_the_saved_account() {
+        let mut session = Session::default();
+        let event = session.restored(Err(Error::Network), Some(account()));
+        assert!(matches!(event, Event::AccountReady(a) if a.email == "alex@example.com"));
+        assert!(session.signed_in);
+        // Nothing saved, or a login the service or vault refused, still needs sign-in.
+        for (error, saved) in [
+            (Error::Network, None),
+            (Error::Vault, Some(account())),
+            (Error::Configuration, None),
+        ] {
+            let mut session = Session::default();
+            let event = session.restored(Err(error), saved);
+            assert!(matches!(event, Event::SignedOut(Some(_))), "{error:?}");
+            assert!(!session.signed_in);
+        }
+    }
+
+    #[test]
+    fn a_dropped_connection_retries_later_without_signing_out() {
+        let mut session = Session::default();
+        session.accepted(account());
+        let start = Instant::now();
+        assert!(session.maintain(start, || Err(Error::Network)).is_none());
+        assert!(session.signed_in);
+        let early = session.maintain(start + Duration::from_secs(1), || {
+            panic!("an outage must not be retried every second")
+        });
+        assert!(early.is_none());
+        let back = session.maintain(start + RETRY_DELAY, || Ok(()));
+        assert!(matches!(back, Some(Event::Reconnected)));
+        assert!(
+            session.maintain(start + RETRY_DELAY, || Ok(())).is_none(),
+            "reconnection is reported once"
+        );
+    }
+
+    #[test]
+    fn a_rejected_login_still_signs_out() {
+        let mut session = Session::default();
+        session.accepted(account());
+        let event = session.maintain(Instant::now(), || Err(Error::Unauthorized));
+        assert!(matches!(event, Some(Event::SignedOut(Some(_)))));
+        assert!(!session.signed_in);
+        assert!(
+            session
+                .maintain(Instant::now(), || panic!("signed out"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn failed_actions_report_the_problem_without_signing_out() {
+        let mut session = Session::default();
+        session.accepted(account());
+        for (error, valid) in [(Error::Network, false), (Error::InvalidCode, true)] {
+            assert!(matches!(session.failed(error, valid), Event::SyncFailed(_)));
+            assert!(session.signed_in);
+        }
+        assert!(matches!(
+            session.failed(Error::Unauthorized, true),
+            Event::SignedOut(Some(_))
+        ));
+        assert!(!session.signed_in);
     }
 }

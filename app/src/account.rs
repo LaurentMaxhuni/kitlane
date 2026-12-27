@@ -10,6 +10,7 @@ impl KitlaneApp {
         self.paired_devices.clear();
         self.plans.clear();
         self.pairing = None;
+        self.removing_device = None;
         self.pairing_transition = None;
         self.sync = SyncUi::default();
         self.claude.sign_out();

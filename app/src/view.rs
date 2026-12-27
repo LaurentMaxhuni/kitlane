@@ -282,19 +282,23 @@ impl KitlaneApp {
 
     fn navigation(&mut self, ui: &mut egui::Ui, compact: bool) {
         let p = theme::palette(self.dark);
-        // Four items share one compact row without wrapping at the 480 px minimum.
+        // Up to four items share one compact row without wrapping at the 480 px minimum.
         if compact {
             ui.spacing_mut().button_padding.x = 8.0;
             ui.spacing_mut().item_spacing.x = 6.0;
         }
         let compact_width =
             ((ui.available_width() - ui.spacing().item_spacing.x * 3.0) / 4.0).clamp(80.0, 108.0);
+        let assistant = self.claude.configured == Some(true);
         for (page, label, icon) in [
             (Page::Library, "Library", Icon::Library),
             (Page::Devices, "Devices", Icon::Devices),
             (Page::Assistant, "Assistant", Icon::Assistant),
             (Page::Settings, "Settings", Icon::Settings),
         ] {
+            if page == Page::Assistant && !assistant {
+                continue;
+            }
             let selected = self.page == page;
             let icon = theme::icon_image(icon, 18.0, if selected { p.info_text } else { p.muted });
             let text = RichText::new(label).color(if selected { p.info_text } else { p.text });
@@ -1046,7 +1050,7 @@ impl KitlaneApp {
             }
         });
         self.automation_settings(ui);
-        self.claude_settings(ui);
+        self.ai_settings(ui);
         if let Some(account) = self.account.clone() {
             ui.add_space(16.0);
             card(p).show(ui, |ui| {
