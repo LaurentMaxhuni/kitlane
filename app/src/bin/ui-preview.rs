@@ -37,7 +37,7 @@ mod preview {
         time::{Duration, Instant},
     };
 
-    const USAGE: &str = "ui-preview --page library|devices|settings|welcome|appearance|setup-device|setup-review|pair-service|pair-consent|pair-review|pair-done|sign-in|assistant --theme light|dark --state normal|empty|loading|error|long|reduced|details|automation|alternatives|generated|ai-settings|filtered --width 480..4096 --height 360..2160 --output ABSOLUTE.png";
+    const USAGE: &str = "ui-preview --page library|devices|settings|welcome|appearance|setup-device|setup-review|pair-service|pair-consent|pair-review|pair-done|sign-in|assistant --theme light|dark --state normal|empty|loading|error|long|reduced|details|automation|alternatives|generated|ai-settings|filtered|many|install|chat|identify --width 480..4096 --height 360..2160 --output ABSOLUTE.png";
     const TIMEOUT: Duration = Duration::from_secs(15);
 
     #[derive(Debug, PartialEq)]
@@ -114,9 +114,13 @@ mod preview {
                     | "generated"
                     | "ai-settings"
                     | "filtered"
+                    | "many"
+                    | "install"
+                    | "chat"
+                    | "identify"
             ) {
                 return Err(
-                    "State must be normal, empty, loading, error, long, reduced, details, automation, alternatives, generated, ai-settings, or filtered".into(),
+                    "State must be normal, empty, loading, error, long, reduced, details, automation, alternatives, generated, ai-settings, filtered, many, install, chat, or identify".into(),
                 );
             }
             let dimension = |value: OsString, name: &str, min: u32, max: u32| {
@@ -292,6 +296,10 @@ mod preview {
                         "long",
                         "ai-settings",
                         "filtered",
+                        "many",
+                        "install",
+                        "chat",
+                        "identify",
                     ] {
                         let mut args = args();
                         args[1] = page.into();

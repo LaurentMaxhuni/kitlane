@@ -449,7 +449,10 @@ fn markdown_lite(ui: &mut egui::Ui, text: &str) {
             Some(rest) => format!("  •  {rest}"),
             None => match trimmed.strip_prefix('#') {
                 Some(rest) => {
-                    ui.label(RichText::new(rest.trim_start_matches('#').trim()).strong());
+                    ui.label(
+                        RichText::new(rest.trim_start_matches('#').trim())
+                            .family(crate::theme::semibold()),
+                    );
                     continue;
                 }
                 None => line.clone(),
@@ -468,8 +471,8 @@ fn proposal_card(ui: &mut egui::Ui, proposal: &Proposal, p: &Palette) -> Option<
         .inner_margin(14)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            caption(ui, "INSTALL PROPOSAL · NOTHING INSTALLED YET", p);
-            ui.label(RichText::new(&proposal.product_name).strong());
+            caption(ui, "Install proposal, nothing installed yet", p);
+            ui.label(RichText::new(&proposal.product_name).family(crate::theme::semibold()));
             ui.add(
                 egui::Label::new(format!(
                     "{} package {} for {}",
@@ -597,7 +600,9 @@ pub(super) fn match_control(
                                     .color(p.warning_text)
                                     .size(12.0),
                             );
-                            ui.label(RichText::new(&found.product_name).strong());
+                            ui.label(
+                                RichText::new(&found.product_name).family(crate::theme::semibold()),
+                            );
                             caption(
                                 ui,
                                 format!(
@@ -725,6 +730,38 @@ impl KitlaneApp {
     }
 
     /// Library details control for a local app the catalog cannot identify.
+    /// Fixture for the preview tool: a consented chat with one install proposal.
+    #[cfg(debug_assertions)]
+    pub(super) fn preview_chat(&mut self) {
+        self.claude.chat.consent = true;
+        self.claude.chat.lines = vec![
+            Line {
+                user: true,
+                text: "Which apps from my laptop can I install here?".into(),
+                proposals: vec![],
+            },
+            Line {
+                user: false,
+                text:
+                    "VLC media player is available for Windows. Review it before anything installs."
+                        .into(),
+                proposals: vec![Proposal {
+                    product_id: "vlc-media-player".into(),
+                    product_name: "VLC media player".into(),
+                    target_device_name: "Studio workstation".into(),
+                    target_is_local: true,
+                    install: kitlane_core::catalog::InstallTarget {
+                        manager: kitlane_core::catalog::PackageManager::Winget,
+                        id: "VideoLAN.VLC".into(),
+                        url: "https://winget.run/pkg/VideoLAN/VLC".into(),
+                    },
+                    focus: None,
+                    ai_suggested: true,
+                }],
+            },
+        ];
+    }
+
     pub(super) fn library_ai_match(&mut self, ui: &mut egui::Ui, app: &InstalledApp) {
         let Some(device) = self.device.clone() else {
             return;
@@ -754,9 +791,15 @@ impl KitlaneApp {
             .unwrap_or(device.platform);
         let mut target = self.claude.match_target.unwrap_or(default_target);
         ui.add_space(12.0);
-        card(p).show(ui, |ui| {
+        ui.separator();
+        ui.add_space(8.0);
+        ui.scope(|ui| {
             ui.set_min_width(ui.available_width());
-            ui.heading("Identify this app");
+            ui.label(
+                egui::RichText::new("Identify this app")
+                    .size(15.0)
+                    .family(theme::semibold()),
+            );
             caption(ui, "The catalog has no match for this app. Claude can compare it with catalog products; you decide whether the suggestion is right.", p);
             let busy = self.claude.matches.contains_key(&(device.id.clone(), app.id.clone()));
             ui.add_enabled_ui(!busy, |ui| {
@@ -779,40 +822,60 @@ impl KitlaneApp {
 
     pub(super) fn claude_settings(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(self.dark);
-        ui.add_space(16.0);
-        card(p).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            let heading = ui.label(RichText::new("Claude (Anthropic)").size(18.0).strong());
-            if std::mem::take(&mut self.claude.open_key_settings) {
-                heading.scroll_to_me_animation(Some(egui::Align::Min), egui::style::ScrollAnimation::none());
-            }
-            caption(ui, "Powers AI-suggested matches for unknown apps and the Assistant. Requests run only when you ask.", p);
+        if std::mem::take(&mut self.claude.open_key_settings) {
+            ui.scroll_to_cursor_animation(
+                Some(egui::Align::Min),
+                egui::style::ScrollAnimation::none(),
+            );
+        }
+        super::view::section(ui, "Claude (Anthropic)", p, |ui| {
+            caption(
+                ui,
+                "Powers AI-suggested matches for unknown apps and the Assistant. Requests run only when you ask.",
+                p,
+            );
             ui.label(match self.claude.configured {
                 Some(true) => "API key available",
                 Some(false) => "Add your Anthropic API key to enable Claude features",
                 None => "Checking credential storage…",
             });
-            ui.add(
-                egui::TextEdit::singleline(&mut self.claude.key_input)
-                    .password(true)
-                    .hint_text("Anthropic API key")
-                    .desired_width(f32::INFINITY)
-                    .char_limit(512),
-            );
+            let label = ui.label("Anthropic API key");
+            theme::input(
+                ui,
+                &mut self.claude.key_input,
+                "Enter your API key",
+                true,
+                512,
+            )
+            .labelled_by(label.id);
             let ready = self.claude.worker.is_some();
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(ready && !self.claude.key_input.trim().is_empty(), egui::Button::new("Save key securely")).clicked() {
+                if ui
+                    .add_enabled(
+                        ready && !self.claude.key_input.trim().is_empty(),
+                        egui::Button::new("Save key securely"),
+                    )
+                    .clicked()
+                {
                     let key = Zeroizing::new(std::mem::take(&mut self.claude.key_input));
                     self.claude.message = None;
                     self.claude.send(ClaudeCommand::SaveKey(key));
                 }
-                if ui.add_enabled(ready && self.claude.configured == Some(true) && !self.claude.checking, egui::Button::new("Check key")).clicked()
+                if ui
+                    .add_enabled(
+                        ready && self.claude.configured == Some(true) && !self.claude.checking,
+                        egui::Button::new("Check key"),
+                    )
+                    .clicked()
                     && self.claude.send(ClaudeCommand::CheckKey)
                 {
                     self.claude.checking = true;
                     self.claude.message = None;
                 }
-                if ui.add_enabled(ready, egui::Button::new("Forget saved key")).clicked() {
+                if ui
+                    .add_enabled(ready, egui::Button::new("Forget saved key"))
+                    .clicked()
+                {
                     self.claude.message = None;
                     self.claude.send(ClaudeCommand::ForgetKey);
                 }
@@ -820,7 +883,11 @@ impl KitlaneApp {
                     theme::activity(ui);
                 }
             });
-            caption(ui, "Saved keys stay in your operating system's credential store and take precedence over ANTHROPIC_API_KEY. Forget removes only the saved key. Check key contacts Anthropic without using tokens.", p);
+            caption(
+                ui,
+                "Saved keys stay in your operating system's credential store and take precedence over ANTHROPIC_API_KEY. Forget removes only the saved key. Check key contacts Anthropic without using tokens.",
+                p,
+            );
             if let Some(message) = &self.claude.message {
                 caption(ui, message, p);
             }
@@ -847,7 +914,11 @@ impl KitlaneApp {
         if self.claude.configured != Some(true) {
             card(p).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("Connect Claude").size(18.0).strong());
+                ui.label(
+                    RichText::new("Connect Claude")
+                        .size(18.0)
+                        .family(crate::theme::semibold()),
+                );
                 caption(
                     ui,
                     "Your Anthropic API key stays in your operating system’s credential store.",
@@ -881,9 +952,9 @@ impl KitlaneApp {
             }
             for line in &self.claude.chat.lines {
                 ui.add_space(8.0);
-                caption(ui, if line.user { "YOU" } else { "CLAUDE" }, p);
+                caption(ui, if line.user { "You" } else { "Claude" }, p);
                 if line.user {
-                    ui.add(egui::Label::new(RichText::new(&line.text).strong()).wrap());
+                    ui.add(egui::Label::new(RichText::new(&line.text).family(crate::theme::semibold())).wrap());
                 } else {
                     markdown_lite(ui, &line.text);
                 }
@@ -912,6 +983,7 @@ impl KitlaneApp {
         let response = ui.add(
             egui::TextEdit::multiline(&mut self.claude.chat.input)
                 .hint_text("Ask about your apps and devices")
+                .margin(egui::Margin::symmetric(12, 9))
                 .desired_rows(2)
                 .desired_width(f32::INFINITY)
                 .char_limit(MAX_MESSAGE_CHARS),
@@ -1188,7 +1260,7 @@ mod tests {
                     assert_eq!(idle, 4, "Repaint causes: {:?}", ctx.repaint_causes());
                     // The proposal card renders after consent; the consent card before it.
                     let expected = if consent {
-                        "INSTALL PROPOSAL"
+                        "Install proposal"
                     } else {
                         "Before you start"
                     };

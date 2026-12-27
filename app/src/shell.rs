@@ -170,6 +170,20 @@ impl KitlaneApp {
         if state == "empty" {
             apps.clear();
         }
+        if state == "many" {
+            // A real library is mostly apps the catalog does not know.
+            apps.extend(
+                (0..150)
+                    .map(|i| InstalledApp {
+                        id: format!("preview-many-{i}"),
+                        name: format!("Sample tool {}", i + 1),
+                        publisher: Some("Independent publisher".into()),
+                        version: Some(format!("{}.{}.0", i % 9 + 1, i % 7)),
+                        ..apps[0].clone()
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
         if state == "long" {
             apps[0].name = "A very long application name ".repeat(15);
             apps[0].publisher = Some("An unusually long publisher name ".repeat(15));
@@ -274,6 +288,17 @@ impl KitlaneApp {
         }
         if matches!(state, "alternatives" | "ai-settings") {
             app.features.configured = true;
+        }
+        if state == "install" {
+            app.preview_install();
+        }
+        if state == "chat" {
+            app.claude.configured = Some(true);
+            app.preview_chat();
+        }
+        if state == "identify" {
+            app.claude.configured = Some(true);
+            app.selected_app = Some("preview-6".into());
         }
         if state == "ai-settings" {
             app.features.focus_ai_settings = true;
@@ -1329,5 +1354,88 @@ mod tests {
         click(&ctx, &mut app, "Add an API key");
         let text = rendered_text(&ctx, &mut app, 1000.0, 3000.0);
         assert!(shows(&text, "Claude (Anthropic)") && shows(&text, "AI recommendations"));
+    }
+
+    #[test]
+    fn app_names_line_up_whatever_their_logo() {
+        let mut app = KitlaneApp::preview(0, false, "normal");
+        let text = rendered_text(&egui::Context::default(), &mut app, 1200.0, 780.0);
+        let left = |name: &str| {
+            text.iter()
+                .find(|(text, _, _)| text == name)
+                .unwrap_or_else(|| panic!("{name} is not shown"))
+                .1
+                .left()
+        };
+        for name in ["VLC media player", "Figma", "Obsidian"] {
+            assert!(
+                (left(name) - left("Notepad++ (64-bit x64)")).abs() < 1.0,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn library_page_does_not_scroll_until_coverage_is_opened() {
+        for (width, height) in [(480.0, 640.0), (1200.0, 780.0)] {
+            let mut app = KitlaneApp::preview(0, false, "normal");
+            let text = rendered_text(&egui::Context::default(), &mut app, width, height);
+            let footer = text
+                .iter()
+                .find(|(text, _, _)| text == "About availability & scan coverage");
+            assert!(
+                footer.is_some_and(|(_, rect, _)| rect.bottom() <= height),
+                "Footer must fit at {width}×{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn selecting_an_app_opens_details_beside_or_in_place_of_the_list() {
+        for (width, list_stays) in [(1200.0, true), (700.0, false)] {
+            let mut app = KitlaneApp::preview(0, false, "details");
+            let text = rendered_text(&egui::Context::default(), &mut app, width, 780.0);
+            assert!(shows(&text, "On this computer"), "details at {width}");
+            assert_eq!(
+                shows(&text, "VLC media player"),
+                list_stays,
+                "list at {width}"
+            );
+        }
+        let ctx = egui::Context::default();
+        let mut app = KitlaneApp::preview(0, false, "normal");
+        click(&ctx, &mut app, "VideoLAN");
+        assert!(app.selected_app.is_some(), "the whole row opens details");
+    }
+
+    #[test]
+    fn install_confirmation_keeps_its_buttons_on_screen() {
+        for (width, height) in [(480.0, 360.0), (480.0, 640.0), (1200.0, 780.0)] {
+            let mut app = KitlaneApp::preview(1, false, "install");
+            let text = rendered_text(&egui::Context::default(), &mut app, width, height);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            for label in [
+                "Install VLC media player on this computer?",
+                "Cancel",
+                "Install",
+            ] {
+                assert!(
+                    text.iter().any(|(text, rect, clip)| text == label
+                        && screen.contains_rect(*rect)
+                        && clip.contains_rect(*rect)),
+                    "{label} must fit at {width}×{height}"
+                );
+            }
+        }
+        let mut app = KitlaneApp::preview(1, false, "install");
+        let text = rendered_text(&egui::Context::default(), &mut app, 1200.0, 780.0);
+        let publisher = text
+            .iter()
+            .find(|(text, _, _)| text == "Publisher")
+            .unwrap();
+        assert!(
+            publisher.1.height() < 24.0,
+            "Detail labels stay on one line"
+        );
     }
 }

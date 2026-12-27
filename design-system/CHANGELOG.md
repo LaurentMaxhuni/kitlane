@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Made the light and dark themes neutral and added `sidebar` and `hover` roles for the desktop app.
 - Consolidated the package, assets, documentation, and reference in `design-system/` for shared use by the app and marketing website.
 - Scoped Node dependencies, pnpm configuration, and commands to `design-system/`; documented the pure Rust app and separate marketing website.
 

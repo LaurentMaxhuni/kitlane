@@ -6,6 +6,8 @@ use eframe::egui::{
 
 pub struct Palette {
     pub bg: Color32,
+    pub sidebar: Color32,
+    pub hover: Color32,
     pub surface: Color32,
     pub surface_raised: Color32,
     pub text: Color32,
@@ -29,6 +31,11 @@ pub fn palette(dark: bool) -> &'static Palette {
     if dark { &DARK } else { &LIGHT }
 }
 
+/// Inter at weight 600. egui's `strong()` only changes colour, so emphasis needs a real face.
+pub fn semibold() -> FontFamily {
+    FontFamily::Name("Semibold".into())
+}
+
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     for (name, bytes) in [
@@ -44,6 +51,11 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts
             .font_data
             .insert(name.into(), FontData::from_static(bytes).into());
+        let mut semibold = FontData::from_static(bytes);
+        semibold.tweak.coords.push(b"wght", 600.0);
+        fonts
+            .font_data
+            .insert(format!("{name} Semibold"), semibold.into());
     }
     fonts
         .families
@@ -55,7 +67,10 @@ pub fn install_fonts(ctx: &egui::Context) {
         .entry(FontFamily::Monospace)
         .or_default()
         .push("Inter".into());
-    let mut display_fonts = vec!["Sora".into()];
+    let mut strong_fonts = vec!["Inter Semibold".into()];
+    strong_fonts.extend(fonts.families[&FontFamily::Proportional].clone());
+    fonts.families.insert(semibold(), strong_fonts);
+    let mut display_fonts = vec!["Sora Semibold".into()];
     display_fonts.extend(fonts.families[&FontFamily::Proportional].clone());
     fonts
         .families
@@ -74,7 +89,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     style.text_styles = [
         (
             TextStyle::Heading,
-            FontId::new(28.0, FontFamily::Name("Sora".into())),
+            FontId::new(24.0, FontFamily::Name("Sora".into())),
         ),
         (TextStyle::Body, FontId::proportional(14.0)),
         (TextStyle::Button, FontId::proportional(14.0)),
@@ -82,9 +97,9 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         (TextStyle::Monospace, FontId::monospace(12.0)),
     ]
     .into();
-    style.spacing.item_spacing = egui::vec2(12.0, 8.0);
-    style.spacing.button_padding = egui::vec2(14.0, 10.0);
-    style.spacing.interact_size = egui::vec2(42.0, 42.0);
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    style.spacing.interact_size = egui::vec2(34.0, 34.0);
     style.spacing.icon_width = 18.0;
     style.spacing.icon_width_inner = 10.0;
     style.spacing.icon_spacing = 8.0;
@@ -92,9 +107,11 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     style.spacing.menu_margin = egui::Margin::same(8);
     style.animation_time = 0.16;
     style.spacing.scroll.floating = true;
-    style.spacing.scroll.bar_width = 7.0;
-    style.spacing.scroll.floating_width = 3.0;
-    style.spacing.scroll.floating_allocated_width = 3.0;
+    style.spacing.scroll.bar_width = 8.0;
+    style.spacing.scroll.floating_width = 4.0;
+    style.spacing.scroll.floating_allocated_width = 0.0;
+    // Fading cuts rows off mid-line and reads as a rendering fault.
+    style.spacing.scroll.fade.strength = 0.0;
     style.spacing.scroll.dormant_handle_opacity = 0.25;
     style.spacing.scroll.active_handle_opacity = 0.5;
     style.spacing.scroll.interact_handle_opacity = 0.85;
@@ -123,7 +140,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     v.text_cursor.stroke = Stroke::new(2.0, p.focus);
     v.text_cursor.blink = false;
     v.image_loading_spinners = false;
-    v.disabled_alpha = 0.6;
+    v.disabled_alpha = 0.45;
     v.interact_cursor = Some(egui::CursorIcon::PointingHand);
     for widget in [
         &mut v.widgets.noninteractive,
@@ -135,20 +152,20 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         widget.bg_fill = p.surface;
         widget.weak_bg_fill = p.surface;
         widget.bg_stroke = Stroke::new(1.0, p.border);
-        widget.fg_stroke = Stroke::new(1.75, p.text);
-        widget.corner_radius = egui::CornerRadius::same(8);
+        widget.fg_stroke = Stroke::new(1.5, p.text);
+        widget.corner_radius = egui::CornerRadius::same(6);
         widget.expansion = 0.0;
     }
     v.widgets.noninteractive.weak_bg_fill = p.bg;
-    v.widgets.hovered.bg_fill = p.selected;
-    v.widgets.hovered.weak_bg_fill = p.selected;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.focus);
+    v.widgets.hovered.bg_fill = p.hover;
+    v.widgets.hovered.weak_bg_fill = p.surface_raised;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border);
     v.widgets.active.bg_fill = p.selected;
     v.widgets.active.weak_bg_fill = p.selected;
-    v.widgets.active.bg_stroke = Stroke::new(2.0, p.focus);
+    v.widgets.active.bg_stroke = Stroke::new(1.0, p.focus);
     v.widgets.open.bg_fill = p.surface_raised;
     v.widgets.open.weak_bg_fill = p.surface_raised;
-    v.widgets.open.bg_stroke = Stroke::new(1.0, p.focus);
+    v.widgets.open.bg_stroke = Stroke::new(1.0, p.border);
     style.visuals = v;
     ctx.set_style_of(mode, style);
     ctx.set_theme(mode);
@@ -173,22 +190,12 @@ pub fn activity(ui: &mut egui::Ui) {
 }
 
 pub fn feedback(ui: &egui::Ui, response: &Response) {
-    let amount = ui.ctx().animate_bool(
-        response.id.with("feedback"),
-        response.hovered() || response.has_focus(),
-    );
-    if amount > 0.0 && response.enabled() {
+    // Hover is already shown by the control's own fill; this ring marks keyboard focus only.
+    if response.has_focus() && response.enabled() {
         ui.painter().rect_stroke(
             response.rect.expand(1.0),
-            8,
-            Stroke::new(
-                1.0,
-                ui.visuals()
-                    .selection
-                    .stroke
-                    .color
-                    .gamma_multiply(amount * 0.6),
-            ),
+            7,
+            Stroke::new(2.0, palette(ui.visuals().dark_mode).focus),
             egui::StrokeKind::Outside,
         );
     }
@@ -202,12 +209,12 @@ pub fn input(
     limit: usize,
 ) -> Response {
     let response = ui.add_sized(
-        [ui.available_width(), 44.0],
+        [ui.available_width(), 38.0],
         egui::TextEdit::singleline(text)
             .hint_text(hint)
             .password(password)
             .char_limit(limit)
-            .margin(egui::Margin::symmetric(12, 11))
+            .margin(egui::Margin::symmetric(12, 9))
             .desired_width(f32::INFINITY),
     );
     feedback(ui, &response);
@@ -242,7 +249,7 @@ pub fn toggle(ui: &mut egui::Ui, checked: &mut bool, text: &str) -> Response {
 
 pub fn choice(ui: &mut egui::Ui, selected: bool, text: &str) -> Response {
     let p = palette(ui.visuals().dark_mode);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(144.0, 56.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(112.0, 38.0), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::RadioButton,
@@ -255,15 +262,17 @@ pub fn choice(ui: &mut egui::Ui, selected: bool, text: &str) -> Response {
         let highlighted = response.hovered() || response.has_focus();
         ui.painter().rect(
             rect,
-            8,
-            if selected || highlighted {
+            6,
+            if selected {
                 p.selected
+            } else if highlighted {
+                p.hover
             } else {
                 p.surface
             },
             Stroke::new(
                 if response.has_focus() { 2.0 } else { 1.0 },
-                if selected || highlighted {
+                if response.has_focus() {
                     p.focus
                 } else {
                     p.border
@@ -271,18 +280,18 @@ pub fn choice(ui: &mut egui::Ui, selected: bool, text: &str) -> Response {
             ),
             egui::StrokeKind::Inside,
         );
-        let center = egui::pos2(rect.left() + 24.0, rect.center().y);
+        let center = egui::pos2(rect.left() + 20.0, rect.center().y);
         ui.painter().circle(
             center,
-            9.0,
+            7.0,
             p.surface,
-            Stroke::new(1.5, if selected { p.focus } else { p.muted }),
+            Stroke::new(1.5, if selected { p.text } else { p.muted }),
         );
         if selected {
-            ui.painter().circle_filled(center, 4.5, p.info_text);
+            ui.painter().circle_filled(center, 3.5, p.text);
         }
         ui.painter().text(
-            egui::pos2(rect.left() + 44.0, rect.center().y),
+            egui::pos2(rect.left() + 38.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             text,
             TextStyle::Button.resolve(ui.style()),
@@ -300,7 +309,6 @@ pub enum Icon {
     Search,
     Refresh,
     Copy,
-    Monitor,
     Shield,
     Sun,
     Moon,
@@ -311,6 +319,7 @@ pub enum Icon {
     Restore,
     Close,
     Assistant,
+    Check,
 }
 
 pub fn icon(ui: &mut egui::Ui, kind: Icon, size: f32, color: Color32) -> Response {
@@ -346,7 +355,6 @@ pub fn icon_image(kind: Icon, size: f32, color: Color32) -> egui::Image<'static>
         Icon::Search => asset!("search"),
         Icon::Refresh => asset!("refresh-cw"),
         Icon::Copy => asset!("copy"),
-        Icon::Monitor => asset!("monitor"),
         Icon::Shield => asset!("shield-check"),
         Icon::Sun => asset!("sun"),
         Icon::Moon => asset!("moon"),
@@ -357,6 +365,7 @@ pub fn icon_image(kind: Icon, size: f32, color: Color32) -> egui::Image<'static>
         Icon::Restore => asset!("copy"),
         Icon::Close => asset!("x"),
         Icon::Assistant => asset!("message-circle"),
+        Icon::Check => asset!("check"),
     };
     egui::Image::from_bytes(uri, bytes)
         .fit_to_exact_size(egui::vec2(size, size))
@@ -459,5 +468,23 @@ mod tests {
         output.textures_delta.clear();
         assert_eq!(rectangles[0].top(), rectangles[1].top());
         assert_eq!(rectangles[0].height(), rectangles[1].height());
+    }
+
+    #[test]
+    fn emphasis_uses_a_heavier_face_than_body_text() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut widths = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for family in [FontFamily::Proportional, semibold()] {
+                let font = FontId::new(24.0, family);
+                let galley = ui.fonts_mut(|fonts| {
+                    fonts.layout_no_wrap("Library".into(), font, Color32::WHITE)
+                });
+                widths.push(galley.size().x);
+            }
+        });
+        output.textures_delta.clear();
+        assert!(widths[1] > widths[0] + 0.5, "Widths: {widths:?}");
     }
 }

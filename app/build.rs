@@ -12,6 +12,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         ));
         for (field, role) in [
             ("bg", "bg"),
+            ("sidebar", "sidebar"),
+            ("hover", "hover"),
             ("surface", "surface"),
             ("surface_raised", "surfaceRaised"),
             ("text", "text"),

@@ -20,10 +20,11 @@ impl KitlaneApp {
     pub(super) fn window_chrome(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(self.dark);
         egui::Panel::top("window-titlebar")
-            .exact_size(48.0)
+            .exact_size(44.0)
+            .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(p.surface)
+                    .fill(p.sidebar)
                     .inner_margin(Margin::symmetric(16, 4)),
             )
             .show(ui, |ui| {
@@ -40,6 +41,7 @@ impl KitlaneApp {
                     let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.style_mut().spacing.button_padding = Vec2::ZERO;
+                        ui.style_mut().spacing.item_spacing.x = 12.0;
                         ui.style_mut().spacing.interact_size = Vec2::splat(36.0);
                         for (icon, label, command) in [
                             (Icon::Close, "Close window", ViewportCommand::Close),

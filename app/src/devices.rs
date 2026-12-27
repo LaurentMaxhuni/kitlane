@@ -199,13 +199,17 @@ impl KitlaneApp {
     pub(super) fn devices_view(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(self.dark);
         ui.heading("Devices");
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let connect = ui.add(
                 egui::Button::image_and_text(
                     theme::icon_image(Icon::Plus, 16.0, p.action_text),
-                    RichText::new("Connect a device").color(p.action_text),
+                    RichText::new("Connect a device")
+                        .family(theme::semibold())
+                        .color(p.action_text),
                 )
-                .fill(p.action),
+                .fill(p.action)
+                .stroke(egui::Stroke::NONE),
             );
             theme::feedback(ui, &connect);
             if connect.clicked() {
@@ -236,27 +240,15 @@ impl KitlaneApp {
             if self.sync.busy {
                 return;
             }
-            card(p).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("No connected devices yet").size(18.0).strong());
-                caption(ui, "Sign in with the same Google account on your other computer, then connect it with a short code.", p);
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                theme::icon(ui, Icon::Devices, 32.0, p.muted);
+                ui.add_space(8.0);
+                ui.label(RichText::new("No connected devices yet").size(16.0).family(theme::semibold()));
+                ui.add(egui::Label::new(RichText::new("Sign in with the same Google account on your other computer, then connect it with a short code.").color(p.muted)).wrap());
             });
             return;
         }
-        caption(
-            ui,
-            format!(
-                "{} paired device{}",
-                self.paired_devices.len(),
-                if self.paired_devices.len() == 1 {
-                    ""
-                } else {
-                    "s"
-                }
-            ),
-            p,
-        );
-        ui.add_space(16.0);
         let mut requested = None;
         let mut removing = self.removing_device.clone();
         let mut confirmed = None;
@@ -265,44 +257,76 @@ impl KitlaneApp {
             let peer = self.peers.iter().find(|peer| peer.device.id == device.id);
             card(p).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                let confirming = removing.as_ref() == Some(&device.id);
                 ui.horizontal(|ui| {
-                    egui::Frame::new().fill(p.info_bg).corner_radius(12).inner_margin(12).show(ui, |ui| { theme::icon(ui, Icon::Devices, 32.0, p.info_text); });
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&device.name).size(18.0).strong());
-                        caption(ui, format!("{} · {}", device.platform.label(),device.architecture), p);
-                        if let Some(peer)=peer {caption(ui,format!("{} apps · {}",peer.apps.len(),sync_age(peer.scanned_at_unix_secs)),p);}
-                        else {caption(ui,"Connected · inventory hasn't been shared yet",p);}
+                    theme::icon(ui, Icon::Devices, 24.0, p.muted);
+                    ui.add_space(4.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !confirming && ui.push_id(("remove", &device.id), |ui| ui.button("Remove device")).inner.clicked() {
+                            removing = Some(device.id.clone());
+                        }
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(egui::Label::new(RichText::new(&device.name).size(16.0).family(theme::semibold())).truncate());
+                            let status = peer.map_or_else(
+                                || format!("{}, app list not shared yet", device.platform.label()),
+                                |peer| format!("{}, {} apps. {}", device.platform.label(), peer.apps.len(), sync_age(peer.scanned_at_unix_secs)),
+                            );
+                            caption(ui, status, p);
+                        });
                     });
                 });
-                ui.add_space(12.0);
+                if confirming {
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(format!("Remove {}? The two computers will stop sharing app lists. Installed apps stay, and you can pair again with a new code.", device.name)).wrap());
+                    ui.horizontal_wrapped(|ui| {
+                        let ready = !self.sync.busy && self.worker.is_some();
+                        if ui.add_enabled(ready, egui::Button::new(RichText::new("Yes, remove").color(p.danger_text))).clicked() {
+                            confirmed = Some(device.id.clone());
+                        }
+                        if ui.button("Keep device").clicked() { removing = None; }
+                    });
+                }
+                ui.add_space(8.0);
                 if peer.is_some(){ui.push_id(&device.id, |ui| {
                     // `open_proposal` focus: expand once, then let the user collapse it.
                     let focus_here = !self.proposal_scrolled && self.proposal_focus.as_ref().is_some_and(|f| f.peer_device_id == device.id);
                     egui::CollapsingHeader::new("Shared apps & compatibility").open(focus_here.then_some(true)).show(ui, |ui| {
                         caption(ui, "Compatibility with this computer. Nothing installs unless you choose Install and confirm it on this computer.", p);
-                        egui::ScrollArea::vertical().animated(!self.settings.reduced_motion).max_height(280.0).show(ui, |ui| {
+                        // One page scroll; a second scroll area inside the card trapped the wheel.
+                        ui.vertical(|ui| {
                             for (index, plan) in self.plans.iter().enumerate().filter(|(_, plan)| plan.source_devices.contains(&device.id)) {
                                 let focused = self.proposal_focus.as_ref().is_some_and(|f| f.peer_device_id == device.id && plan.product_id.as_deref() == Some(f.product_id.as_str()));
-                                let entry = egui::Frame::new().fill(if focused { p.selected } else { egui::Color32::TRANSPARENT }).corner_radius(8).inner_margin(if focused { 8 } else { 0 }).show(ui, |ui| {
-                                    ui.label(RichText::new(&plan.name).strong());
-                                    caption(ui, format!("{} · {}", plan.status.label(), plan.reason), p);
-                                    super::assistant::plan_entry_ai(ui, &mut self.claude, &self.peers, self.device.as_ref(), &device.id, plan, self.ai_plan_entries.contains(&index), p);
-                                    if plan.status == PlanStatus::ReviewRequired
-                                        && let (Some(product_id), Some(target)) = (&plan.product_id, &plan.install)
-                                    {
-                                        let job = latest_install(&self.features.state.jobs, product_id);
-                                        ui.horizontal_wrapped(|ui| {
-                                            let ready = local_manager == Some(target.manager) && !install_blocked(job);
-                                            if ui.add_enabled(ready, egui::Button::new(format!("Install with {}", target.manager.label())))
-                                                .on_hover_text("Review package details and agreements before anything installs")
-                                                .clicked()
-                                            {
-                                                requested = Some((product_id.clone(), plan.name.clone(), target.clone()));
+                                ui.add_space(8.0);
+                                let entry = egui::Frame::new().fill(if focused { p.selected } else { egui::Color32::TRANSPARENT }).corner_radius(6).inner_margin(egui::Margin::symmetric(if focused { 8 } else { 0 }, 4)).show(ui, |ui| {
+                                    let install = (plan.status == PlanStatus::ReviewRequired).then_some(()).and(plan.product_id.as_ref().zip(plan.install.as_ref()));
+                                    let job = install.and_then(|(product_id, _)| latest_install(&self.features.state.jobs, product_id));
+                                    ui.horizontal(|ui| {
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if let Some((product_id, target)) = install {
+                                                let ready = local_manager == Some(target.manager) && !install_blocked(job);
+                                                if ui.add_enabled(ready, egui::Button::new(format!("Install with {}", target.manager.label())))
+                                                    .on_hover_text("Review package details and agreements before anything installs")
+                                                    .clicked()
+                                                {
+                                                    requested = Some((product_id.clone(), plan.name.clone(), target.clone()));
+                                                }
                                             }
-                                            if let Some(note) = unverified(target.manager) { caption(ui, note, p); }
+                                            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                ui.add(egui::Label::new(RichText::new(&plan.name).family(theme::semibold())).truncate());
+                                                caption(ui, plan.status.label(), p);
+                                            });
                                         });
-                                        if let Some(job) = job { caption(ui, install_status(job), p); }
-                                    }
+                                    });
+                                    ui.spacing_mut().interact_size.y = 22.0;
+egui::CollapsingHeader::new(RichText::new("Compatibility notes").size(13.0).color(p.muted))
+                                        .id_salt(("notes", index))
+                                        .default_open(focused)
+                                        .show_unindented(ui, |ui| caption(ui, &plan.reason, p));
+                                    super::assistant::plan_entry_ai(ui, &mut self.claude, &self.peers, self.device.as_ref(), &device.id, plan, self.ai_plan_entries.contains(&index), p);
+                                    if let Some(note) = install.and_then(|(_, target)| unverified(target.manager)) { caption(ui, note, p); }
+                                    if let Some(job) = job { caption(ui, install_status(job), p); }
                                 }).response;
                                 if focused && !self.proposal_scrolled {
                                     entry.scroll_to_me(Some(egui::Align::Center));
@@ -315,19 +339,6 @@ impl KitlaneApp {
                         });
                     });
                 });}
-                ui.add_space(8.0);
-                if removing.as_ref() == Some(&device.id) {
-                    ui.add(egui::Label::new(format!("Remove {}? The two computers will stop sharing app lists. Installed apps stay, and you can pair again with a new code.", device.name)).wrap());
-                    ui.horizontal_wrapped(|ui| {
-                        let ready = !self.sync.busy && self.worker.is_some();
-                        if ui.add_enabled(ready, egui::Button::new(RichText::new("Yes, remove").color(p.danger_text))).clicked() {
-                            confirmed = Some(device.id.clone());
-                        }
-                        if ui.button("Keep device").clicked() { removing = None; }
-                    });
-                } else if ui.push_id(("remove", &device.id), |ui| ui.button("Remove device")).inner.clicked() {
-                    removing = Some(device.id.clone());
-                }
             });
             ui.add_space(16.0);
         }
@@ -422,6 +433,40 @@ impl KitlaneApp {
         dialog.events = Some(receiver);
     }
 
+    /// Fixture for the preview tool: a machine-wide package with agreements to review.
+    #[cfg(debug_assertions)]
+    pub(super) fn preview_install(&mut self) {
+        self.installs.dialog = Some(InstallDialog {
+            product_id: "vlc-media-player".into(),
+            name: "VLC media player".into(),
+            target: InstallTarget {
+                manager: PackageManager::Winget,
+                id: "VideoLAN.VLC".into(),
+                url: "https://winget.run/pkg/VideoLAN/VLC".into(),
+            },
+            stage: InstallStage::Review {
+                details: Box::new(PackageDetails {
+                    manager: PackageManager::Winget,
+                    id: "VideoLAN.VLC".into(),
+                    name: "VLC media player".into(),
+                    version: "3.0.24".into(),
+                    publisher: Some("VideoLAN".into()),
+                    homepage: Some("https://www.videolan.org/".into()),
+                    license: Some("GPL-2.0".into()),
+                    license_url: Some("https://www.videolan.org/legal.html".into()),
+                    privacy_url: None,
+                    agreements: Some("Sample agreement text for this preview.".into()),
+                    installer_type: Some("wix".into()),
+                    notes: vec![],
+                    scope: PackageScope::Machine,
+                }),
+                accepted: false,
+                administrator: false,
+            },
+            events: None,
+        });
+    }
+
     fn install_dialog(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.installs.dialog.as_mut() else {
             return;
@@ -445,12 +490,18 @@ impl KitlaneApp {
                 egui::Frame::new()
                     .fill(p.surface)
                     .stroke(egui::Stroke::new(1.0, p.border))
-                    .corner_radius(16)
-                    .inner_margin(if width < 600.0 { 20 } else { 28 }),
+                    .corner_radius(12)
+                    .inner_margin(24),
             )
             .show(ctx, |ui| {
                 ui.set_width((width - 96.0).clamp(240.0, 520.0));
-                ui.heading(format!("Install {} on this computer?", dialog.name));
+                let manager = dialog.target.manager;
+                egui::ScrollArea::vertical()
+                    .animated(!reduced)
+                    // Everything above the buttons scrolls, so they stay on screen in short windows.
+                    .max_height((height - 150.0).max(120.0))
+                    .show(ui, |ui| egui::Frame::new().inner_margin(egui::Margin { right: 14, ..egui::Margin::ZERO }).show(ui, |ui| {
+                ui.label(RichText::new(format!("Install {} on this computer?", dialog.name)).size(20.0).family(egui::FontFamily::Name("Sora".into())));
                 caption(ui, format!("{} package {}", dialog.target.manager.label(), dialog.target.id), p);
                 ui.hyperlink_to("Catalog source", &dialog.target.url);
                 if let Some(note) = unverified(dialog.target.manager) {
@@ -461,11 +512,7 @@ impl KitlaneApp {
                     ui.add(egui::Label::new(RichText::new("Package listings may be community-maintained. Installing downloads and runs a third-party installer on this computer. Kitlane reports success only after the app appears in a fresh scan.").color(p.info_text)).wrap());
                 });
                 ui.add_space(12.0);
-                let manager = dialog.target.manager;
-                egui::ScrollArea::vertical()
-                    .animated(!reduced)
-                    .max_height((height - 300.0).max(120.0))
-                    .show(ui, |ui| match &mut dialog.stage {
+                    match &mut dialog.stage {
                         InstallStage::Fetching => {
                             ui.horizontal(|ui| {
                                 theme::activity(ui);
@@ -476,7 +523,7 @@ impl KitlaneApp {
                             // Machine scope is stated first, before any other detail.
                             if details.requires_administrator() {
                                 egui::Frame::new().stroke(egui::Stroke::new(1.0, p.warning_text)).corner_radius(8).inner_margin(10).show(ui, |ui| {
-                                    ui.add(egui::Label::new(RichText::new("Machine-wide install: administrator approval required").strong().color(p.warning_text)).wrap());
+                                    ui.add(egui::Label::new(RichText::new("Machine-wide install: administrator approval required").family(crate::theme::semibold()).color(p.warning_text)).wrap());
                                     ui.add(egui::Label::new(RichText::new(MACHINE_WIDE_NOTE).color(p.warning_text)).wrap());
                                 });
                                 ui.checkbox(administrator, ADMINISTRATOR_CONSENT);
@@ -496,7 +543,7 @@ impl KitlaneApp {
                                 ];
                                 // Scope is a WinGet choice; Homebrew and Flatpak installs are per-user.
                                 for (label, value) in rows.into_iter().filter(|(label, _)| *label != "Scope" || manager == PackageManager::Winget) {
-                                    caption(ui, label, p);
+                                    ui.add(egui::Label::new(RichText::new(label).size(13.0).color(p.muted)).extend());
                                     ui.add(egui::Label::new(value.unwrap_or_else(|| "Not reported".into())).wrap());
                                     ui.end_row();
                                 }
@@ -514,7 +561,7 @@ impl KitlaneApp {
                             }
                             if let Some(agreements) = &details.agreements {
                                 ui.add_space(8.0);
-                                ui.label(RichText::new("Package agreements").strong());
+                                ui.label(RichText::new("Package agreements").family(crate::theme::semibold()));
                                 egui::Frame::new().stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(8).show(ui, |ui| {
                                     ui.add(egui::Label::new(agreements.as_str()).wrap().selectable(true));
                                 });
@@ -536,18 +583,20 @@ impl KitlaneApp {
                         InstallStage::Failed(error) => {
                             ui.add(egui::Label::new(RichText::new(error.as_str()).color(p.danger_text)).wrap());
                         }
-                    });
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    let finished = matches!(dialog.stage, InstallStage::Queued | InstallStage::Failed(_));
-                    if ui.button(if finished { "Close" } else { "Cancel" }).clicked() {
-                        close = true;
                     }
+                    }));
+                ui.add_space(16.0);
+                // Same order as the pairing dialog: main action on the right edge.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if matches!(dialog.stage, InstallStage::Review { .. }) {
                         let ready = live && dialog.stage.can_confirm();
                         let response = ui.add_enabled(ready, super::view::primary("Install", p, ready));
                         theme::feedback(ui, &response);
                         confirm = response.clicked();
+                    }
+                    let finished = matches!(dialog.stage, InstallStage::Queued | InstallStage::Failed(_));
+                    if ui.button(if finished { "Close" } else { "Cancel" }).clicked() {
+                        close = true;
                     }
                 });
             });

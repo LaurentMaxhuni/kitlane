@@ -1,6 +1,6 @@
-use super::view::{caption, card, primary};
+use super::view::{caption, primary, wide};
 use super::*;
-use crate::theme::{self, Icon};
+use crate::theme;
 use egui::{Frame, RichText, Vec2};
 
 impl KitlaneApp {
@@ -23,16 +23,24 @@ impl KitlaneApp {
                 egui::ScrollArea::vertical()
                     .animated(!self.settings.reduced_motion)
                     .show(ui, |ui| {
-                        ui.add_space((ui.available_height() * 0.25 - 65.0).max(0.0));
+                        ui.add_space((ui.available_height() * 0.5 - 170.0).max(0.0));
                         ui.horizontal(|ui| {
-                            ui.add_space(((ui.available_width() - 480.0) / 2.0).max(0.0));
+                            let width = ui.available_width().min(340.0);
+                            ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
                             ui.vertical(|ui| {
-                                ui.set_width(ui.available_width().min(480.0));
+                                ui.set_width(width);
+                                ui.add(
+                                    egui::Image::from_bytes(
+                                        "bytes://kitlane-app-icon",
+                                        include_bytes!("../../design-system/assets/icons/app-icon-128.png"),
+                                    )
+                                    .fit_to_exact_size(Vec2::splat(48.0)),
+                                );
+                                ui.add_space(12.0);
                                 ui.heading("Sign in to Kitlane");
                                 ui.label(RichText::new("Use the same Google account on each computer you want to connect.").color(p.muted));
-                                ui.add_space(8.0);
-                                card(p).inner_margin(16).show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
+                                ui.add_space(16.0);
+                                ui.scope(|ui| {
                                     if self.auth_busy {
                                         ui.horizontal_wrapped(|ui| {
                                             theme::activity(ui);
@@ -49,7 +57,7 @@ impl KitlaneApp {
                                         }
                                     } else {
                                         let ready = self.worker.is_some() && self.device.is_some();
-                                        let response = ui.add_enabled(ready, primary("Continue with Google", p, ready).min_size(Vec2::new(ui.available_width(), 44.0)));
+                                        let response = wide(ui, ready, primary("Continue with Google", p, ready));
                                         theme::feedback(ui, &response);
                                         if response.clicked() && let Some(worker) = &self.worker {
                                             match worker.try_send(Command::SignIn) {
@@ -65,10 +73,8 @@ impl KitlaneApp {
                                     if let Some(error) = &self.error {
                                         ui.colored_label(p.danger_text, error);
                                     }
-                                    ui.horizontal_wrapped(|ui| {
-                                        theme::icon(ui, Icon::Shield, 16.0, p.info_text);
-                                        caption(ui, "Inventory stays on this computer until you choose Sync.", p);
-                                    });
+                                    ui.add_space(8.0);
+                                    caption(ui, "Your app list stays on this computer until you choose Sync.", p);
                                 });
                             });
                         });

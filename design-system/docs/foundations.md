@@ -26,7 +26,7 @@ Prefer one grouped surface for an app list, using dividers between entries. Alig
 
 Controls use an 8 px radius, grouped surfaces 12 px, and larger panels/dialogs 16 px. Pills are reserved for small bounded utility shapes. The rounded-square app icon has its own source geometry; do not force the logo tiles to use control radii.
 
-Standard controls are 42 px tall, compact actions 34 px, and prominent actions 48 px. Use at least 24 px target areas with sufficient separation; use the larger control sizes for touch interaction.
+Standard controls are 42 px tall, compact actions 34 px, and prominent actions 48 px. The desktop app is denser: 34 px controls with a 6 px radius, dialogs with a 12 px radius, 38 px fields and 40 px full-width actions. Use at least 24 px target areas with sufficient separation; use the larger control sizes for touch interaction.
 
 ## Icons and artwork
 
