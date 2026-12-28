@@ -1,9 +1,10 @@
-use super::view::{caption, card, primary};
+use super::view::{caption, primary, section};
 use super::*;
 use crate::theme;
+use egui::RichText;
 use kitlane_core::{
     maintenance::{JobStatus, MaintenanceAction, MaintenanceState, ProgramPolicy},
-    model::InstalledApp,
+    model::{InstalledApp, InventorySource},
     suggestions::{Preferences, Suggestion},
 };
 use std::{
@@ -39,7 +40,11 @@ enum FeatureCommand {
 }
 
 enum FeatureEvent {
-    State(MaintenanceState, bool),
+    State(
+        MaintenanceState,
+        bool,
+        crate::maintenance_agent::AgentHealth,
+    ),
     Suggestions(String, Result<Vec<Suggestion>, String>),
     Error(String),
 }
@@ -65,6 +70,9 @@ impl FeatureWorker {
         let (sender, events) = mpsc::channel();
         let handle = std::thread::spawn(move || {
             let ai = crate::ai_client::Client::new().map(std::sync::Arc::new);
+            if let Err(error) = crate::maintenance_agent::start_on_launch() {
+                let _ = sender.send(FeatureEvent::Error(error));
+            }
             while let Ok(command) = receiver.recv() {
                 if let FeatureCommand::Suggest {
                     app,
@@ -168,16 +176,17 @@ impl FeatureWorker {
                     }
                     crate::maintenance_agent::load()
                 })();
+                let health = crate::maintenance_agent::health();
                 let event = match result {
                     Ok(state) => match ai
                         .as_ref()
                         .map_err(ToString::to_string)
                         .and_then(|client| client.configured().map_err(|e| e.to_string()))
                     {
-                        Ok(configured) => FeatureEvent::State(state, configured),
+                        Ok(configured) => FeatureEvent::State(state, configured, health),
                         Err(error) => {
                             let _ = sender.send(FeatureEvent::Error(error));
-                            FeatureEvent::State(state, false)
+                            FeatureEvent::State(state, false, health)
                         }
                     },
                     Err(error) => FeatureEvent::Error(error),
@@ -199,8 +208,9 @@ impl FeatureWorker {
 #[derive(Default)]
 pub(super) struct Features {
     worker: Option<FeatureWorker>,
-    state: MaintenanceState,
-    configured: bool,
+    pub(super) state: MaintenanceState,
+    health: crate::maintenance_agent::AgentHealth,
+    pub(super) configured: bool,
     key_input: String,
     consent: bool,
     preferences: Preferences,
@@ -263,16 +273,25 @@ impl Features {
             .and_then(|worker| worker.events.try_recv().ok())
         {
             match event {
-                FeatureEvent::State(state, configured) => {
+                FeatureEvent::State(state, configured, health) => {
+                    self.health = health;
                     if self.initialized
                         && state.jobs.iter().any(|job| {
-                            job.kind == kitlane_core::maintenance::JobKind::ProgramUpdate
-                                && job.status == kitlane_core::maintenance::JobStatus::Succeeded
-                                && !self
-                                    .state
-                                    .jobs
-                                    .iter()
-                                    .any(|old| old.id == job.id && old.status == job.status)
+                            matches!(
+                                (job.kind, job.status),
+                                (
+                                    kitlane_core::maintenance::JobKind::ProgramUpdate
+                                        | kitlane_core::maintenance::JobKind::ProgramInstall,
+                                    kitlane_core::maintenance::JobStatus::Succeeded
+                                ) | (
+                                    kitlane_core::maintenance::JobKind::ProgramInstall,
+                                    kitlane_core::maintenance::JobStatus::Current
+                                )
+                            ) && !self
+                                .state
+                                .jobs
+                                .iter()
+                                .any(|old| old.id == job.id && old.status == job.status)
                         })
                     {
                         self.rescan_needed = true;
@@ -320,47 +339,93 @@ impl Features {
 impl KitlaneApp {
     pub(super) fn automation_settings(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(self.dark);
-        ui.add_space(16.0);
         #[cfg(debug_assertions)]
         if std::mem::take(&mut self.features.focus_preview) {
             ui.scroll_to_cursor(Some(egui::Align::Min));
         }
-        card(p).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(egui::RichText::new("Automatic updates").size(18.0));
-            caption(ui, "Choose apps below to update them in the background, including after Kitlane closes. New agreements, pins and restarts need your attention.", p);
-            ui.add_space(12.0);
-            ui.label(egui::RichText::new(format!("Kitlane {}", env!("CARGO_PKG_VERSION"))).strong());
+        section(ui, "Automatic updates", p, |ui| {
+            ui.label(
+                RichText::new(format!("Kitlane {}", env!("CARGO_PKG_VERSION")))
+                    .family(crate::theme::semibold()),
+            );
             let supported = cfg!(all(windows, target_arch = "x86_64"));
             let self_updates_ready = crate::self_update::signing_configured();
-            if !supported { caption(ui, "Automatic updates are currently available on Windows x64. Other platforms require manual updates.", p); }
+            if !supported {
+                caption(
+                    ui,
+                    "Automatic updates are currently available on Windows x64. Other platforms require manual updates.",
+                    p,
+                );
+            }
             let mut kitlane = self.features.state.kitlane_auto_update;
-            if ui.add_enabled_ui(supported && self_updates_ready && self.features.worker.is_some() && self.device.is_some(), |ui| theme::toggle(ui, &mut kitlane, "Keep Kitlane up to date")).inner.changed()
+            let ready = supported && self.features.worker.is_some() && self.device.is_some();
+            if ui
+                .add_enabled_ui(ready && self_updates_ready, |ui| {
+                    theme::toggle(ui, &mut kitlane, "Keep Kitlane up to date")
+                })
+                .inner
+                .changed()
                 && let Some(device) = self.device.clone()
-                && self.features.send(FeatureCommand::Policy { device, programs: self.features.state.programs.clone(), kitlane }) {
+                && self.features.send(FeatureCommand::Policy {
+                    device,
+                    programs: self.features.state.programs.clone(),
+                    kitlane,
+                })
+            {
                 self.features.state.kitlane_auto_update = kitlane;
             }
-            if !self_updates_ready { caption(ui, "Automatic Kitlane updates aren't available yet. You can still install new releases manually.", p); }
-            caption(ui, "Kitlane installs signed updates after its window closes. Automatic checks run about every six hours.", p);
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(supported && self_updates_ready && self.features.worker.is_some(), egui::Button::new("Check Kitlane now")).clicked() { self.features.send(FeatureCommand::Queue(MaintenanceAction::CheckKitlane)); }
-            });
+            if !self_updates_ready {
+                caption(
+                    ui,
+                    "Automatic Kitlane updates aren't available yet. You can still install new releases manually.",
+                    p,
+                );
+            }
+            caption(
+                ui,
+                "Kitlane installs signed updates after its window closes. Automatic checks run about every six hours.",
+                p,
+            );
+            if ui
+                .add_enabled(
+                    ready && self_updates_ready,
+                    egui::Button::new("Check Kitlane now"),
+                )
+                .clicked()
+            {
+                self.features
+                    .send(FeatureCommand::Queue(MaintenanceAction::CheckKitlane));
+            }
             ui.add_space(16.0);
-            ui.separator();
-            ui.add_space(8.0);
-            let selected_count = self.features.state.programs.iter().filter(|policy| policy.enabled).count();
-            ui.label(egui::RichText::new(format!("Installed apps · {selected_count} selected")).strong());
+            let selected_count = self
+                .features
+                .state
+                .programs
+                .iter()
+                .filter(|policy| policy.enabled)
+                .count();
+            ui.label(
+                RichText::new(format!("Installed apps ({selected_count} selected)"))
+                    .family(crate::theme::semibold()),
+            );
+            caption(
+                ui,
+                "Selected apps update in the background. New agreements, pins and restarts need your attention.",
+                p,
+            );
             if let Some(snapshot) = self.snapshot.clone() {
-                egui::CollapsingHeader::new("Choose apps for automatic updates").default_open(true).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("automatic-update-apps").max_height(220.0).min_scrolled_height(180.0).animated(!self.settings.reduced_motion).show(ui, |ui| {
+                egui::CollapsingHeader::new("Choose apps for automatic updates").default_open(false).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("automatic-update-apps").auto_shrink([false, true]).max_height(220.0).min_scrolled_height(180.0).animated(!self.settings.reduced_motion).show(ui, |ui| {
                     let mut any = false;
                     for (app, matched) in snapshot.apps.iter().zip(&self.matches) {
+                        // Program updates verify uninstall-registry installs only.
+                        if app.source != InventorySource::WindowsRegistry { continue; }
                         let MatchOutcome::Matched(product) = matched else { continue; };
                         let Some(winget_id) = &product.winget_id else { continue; };
                         any = true;
                         let mut enabled = self.features.state.programs.iter().any(|policy| policy.app_id == app.id && policy.winget_id == *winget_id && policy.enabled);
                         ui.push_id(&app.id, |ui| {
-                        if ui.add_enabled_ui(supported && self.features.worker.is_some(), |ui| theme::toggle(ui, &mut enabled, &app.name)).inner.changed() {
+                        if ui.add_enabled_ui(ready, |ui| theme::toggle(ui, &mut enabled, &app.name)).inner.changed() {
                             let mut programs = self.features.state.programs.clone();
                             programs.retain(|policy| policy.app_id != app.id);
                             programs.push(ProgramPolicy { app_id: app.id.clone(), winget_id: winget_id.clone(), display_name: app.name.clone(), enabled });
@@ -372,19 +437,40 @@ impl KitlaneApp {
                     });
                 });
             } else {
-                caption(ui, "Refresh your Library to choose apps for automatic updates.", p);
+                caption(
+                    ui,
+                    "Refresh your Library to choose apps for automatic updates.",
+                    p,
+                );
             }
-            let can_check = supported && selected_count > 0 && self.features.worker.is_some();
-            if ui.add_enabled(can_check, primary("Check selected apps", p, can_check)).clicked() {
-                self.features.send(FeatureCommand::Queue(MaintenanceAction::CheckPrograms));
+            let can_check = ready && selected_count > 0;
+            if ui
+                .add_enabled(can_check, primary("Check selected apps", p, can_check))
+                .clicked()
+            {
+                self.features
+                    .send(FeatureCommand::Queue(MaintenanceAction::CheckPrograms));
             }
-            if selected_count == 0 { caption(ui, "Select at least one app above to enable background updates.", p); }
-            caption(ui, format!("Background updates: {}", self.features.state.agent_status), p);
+            if selected_count == 0 {
+                caption(
+                    ui,
+                    "Select at least one app above to enable background updates.",
+                    p,
+                );
+            }
+            caption(
+                ui,
+                format!(
+                    "Background updates: {}",
+                    crate::maintenance_agent::describe(&self.features.state, self.features.health)
+                ),
+                p,
+            );
             ui.add_space(8.0);
             ui.collapsing("Update activity", |ui| {
                 if self.features.state.jobs.is_empty() { ui.label("No update jobs yet."); }
-                for job in self.features.state.jobs.clone().into_iter().rev().take(12) {
-                    egui::CollapsingHeader::new(egui::RichText::new(format!("{} · {}", job.display_name, job_status_label(job.status))).color(job_status_color(job.status, p))).id_salt(&job.id).show(ui, |ui| {
+                for job in self.features.state.activity_jobs(12) {
+                    egui::CollapsingHeader::new(RichText::new(format!("{} · {}", job.display_name, job_status_label(job.status))).color(job_status_color(job.status, p))).id_salt(&job.id).show(ui, |ui| {
                         ui.label(&job.outcome);
                         if let Some(version) = &job.old_version { ui.label(format!("Previous version: {version}")); }
                         if let Some(version) = &job.new_version { ui.label(format!("Result version: {version}")); }
@@ -399,44 +485,116 @@ impl KitlaneApp {
                 }
             });
         });
-        ui.add_space(16.0);
-        if std::mem::take(&mut self.features.focus_ai_settings) {
-            ui.scroll_to_cursor(Some(egui::Align::Min));
-        }
-        card(p).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(egui::RichText::new("AI recommendations").size(18.0));
-            caption(ui, "Open an app's details in your Library to compare alternatives for your workflow. Each request sends only that app, your requirements and relevant candidate facts to TypeSafe.", p);
-            ui.add_space(12.0);
-            ui.colored_label(if self.features.configured { p.success_text } else { p.muted }, if self.features.configured { "Ready to compare alternatives" } else { "API key required" });
-            let label = ui.label("TypeSafe API key");
-            theme::input(ui, &mut self.features.key_input, if self.features.configured { "Enter a replacement key" } else { "Enter your API key" }, true, 4096).labelled_by(label.id);
-            ui.horizontal_wrapped(|ui| {
-                let can_save = !self.features.key_input.trim().is_empty() && self.features.worker.is_some();
-                if ui.add_enabled(can_save, primary("Save key securely", p, can_save)).clicked() {
-                    let key = zeroize::Zeroizing::new(std::mem::take(&mut self.features.key_input));
-                    self.features.send(FeatureCommand::SaveKey(key));
-                }
-                if ui.add_enabled(self.features.configured && self.features.worker.is_some(), egui::Button::new("Forget saved key")).clicked() { self.features.send(FeatureCommand::ForgetKey); }
-            });
-            caption(ui, "Saved keys stay in your operating system's credential store. A key supplied by your environment remains available after Forget.", p);
-        });
         if let Some(message) = &self.features.message {
             ui.add_space(8.0);
             caption(ui, message, p);
         }
     }
 
+    /// AI needs the user's own paid provider keys, so it stays out of the way until one exists.
+    pub(super) fn ai_settings(&mut self, ui: &mut egui::Ui) {
+        if self.features.configured || self.claude.configured == Some(true) {
+            self.recommendation_settings(ui);
+            self.claude_settings(ui);
+            return;
+        }
+        let p = theme::palette(self.dark);
+        let open = self.features.focus_ai_settings || self.claude.open_key_settings;
+        section(ui, "Optional AI features", p, |ui| {
+            caption(
+                ui,
+                "Kitlane works without these. They need your own Anthropic or TypeSafe API key, and the provider may charge you for using it.",
+                p,
+            );
+            egui::CollapsingHeader::new("Add an API key")
+                .open(open.then_some(true))
+                .show_unindented(ui, |ui| {
+                    self.recommendation_settings(ui);
+                    self.claude_settings(ui);
+                });
+        });
+    }
+
+    fn recommendation_settings(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(self.dark);
+        if std::mem::take(&mut self.features.focus_ai_settings) {
+            ui.scroll_to_cursor(Some(egui::Align::Min));
+        }
+        section(ui, "AI recommendations", p, |ui| {
+            caption(
+                ui,
+                "Open an app's details in your Library to compare alternatives for your workflow. Each request sends only that app, your requirements and relevant candidate facts to TypeSafe.",
+                p,
+            );
+            ui.add_space(12.0);
+            ui.colored_label(
+                if self.features.configured {
+                    p.success_text
+                } else {
+                    p.muted
+                },
+                if self.features.configured {
+                    "Ready to compare alternatives"
+                } else {
+                    "API key required"
+                },
+            );
+            let label = ui.label("TypeSafe API key");
+            theme::input(
+                ui,
+                &mut self.features.key_input,
+                if self.features.configured {
+                    "Enter a replacement key"
+                } else {
+                    "Enter your API key"
+                },
+                true,
+                4096,
+            )
+            .labelled_by(label.id);
+            ui.horizontal_wrapped(|ui| {
+                let can_save =
+                    !self.features.key_input.trim().is_empty() && self.features.worker.is_some();
+                if ui
+                    .add_enabled(can_save, primary("Save key securely", p, can_save))
+                    .clicked()
+                {
+                    let key = zeroize::Zeroizing::new(std::mem::take(&mut self.features.key_input));
+                    self.features.send(FeatureCommand::SaveKey(key));
+                }
+                if ui
+                    .add_enabled(
+                        self.features.configured && self.features.worker.is_some(),
+                        egui::Button::new("Forget saved key"),
+                    )
+                    .clicked()
+                {
+                    self.features.send(FeatureCommand::ForgetKey);
+                }
+            });
+            caption(
+                ui,
+                "Saved keys stay in your operating system's credential store. A key supplied by your environment remains available after Forget.",
+                p,
+            );
+        });
+    }
+
     pub(super) fn suggestions_view(&mut self, ui: &mut egui::Ui, app: &InstalledApp) {
+        if !self.features.configured {
+            return;
+        }
         let p = theme::palette(self.dark);
         ui.add_space(12.0);
         #[cfg(debug_assertions)]
         if std::mem::take(&mut self.features.focus_preview) {
             ui.scroll_to_cursor(Some(egui::Align::Min));
         }
-        card(p).show(ui, |ui| {
+        ui.separator();
+        ui.add_space(8.0);
+        ui.scope(|ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(egui::RichText::new("Find an alternative").size(18.0).strong());
+            ui.label(egui::RichText::new("Find an alternative").size(15.0).family(crate::theme::semibold()));
             caption(ui, "Compare apps for your workflow. Review the results before saving a preference.", p);
             ui.add_space(12.0);
             let mut platform = self.features.target_platform.unwrap_or_else(|| self.device.as_ref().map_or(Platform::Windows, |device| device.platform));
@@ -461,13 +619,7 @@ impl KitlaneApp {
             if changed || platform != original_platform { self.features.suggestions.clear(); self.features.suggestion_for = None; }
             ui.add_space(8.0);
             theme::toggle(ui, &mut self.features.consent, "Send this app and my requirements to TypeSafe for comparison");
-            if !self.features.configured {
-                caption(ui, "Add a TypeSafe API key to enable comparisons.", p);
-                if ui.button("Open AI settings").clicked() {
-                    self.features.focus_ai_settings = true;
-                    self.page = Page::Settings;
-                }
-            } else if !self.features.consent {
+            if !self.features.consent {
                 caption(ui, "Allow sharing above to enable this comparison.", p);
             }
             let can_compare = self.features.worker.is_some() && self.features.configured && self.features.consent && !self.features.ai_busy;
@@ -478,7 +630,7 @@ impl KitlaneApp {
             if self.features.suggestion_for.as_deref() == Some(&app.id) {
                 for suggestion in self.features.suggestions.clone() {
                     ui.separator();
-                    ui.label(egui::RichText::new(&suggestion.name).strong());
+                    ui.label(egui::RichText::new(&suggestion.name).family(crate::theme::semibold()));
                     ui.label(&suggestion.explanation);
                     for evidence in &suggestion.evidence { ui.hyperlink_to(&evidence.summary, &evidence.url); }
                     let accepted = self.features.state.accepted_alternatives.get(&app.id) == Some(&suggestion.product_id);
@@ -493,6 +645,10 @@ impl KitlaneApp {
     }
 
     pub(super) fn program_update_control(&mut self, ui: &mut egui::Ui, app: &InstalledApp) {
+        // Program updates verify uninstall-registry installs only; MSIX apps abstain.
+        if app.source != InventorySource::WindowsRegistry {
+            return;
+        }
         let winget_id = self
             .snapshot
             .as_ref()

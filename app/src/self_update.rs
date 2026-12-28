@@ -529,10 +529,7 @@ pub fn install(staged: &StagedUpdate) -> Result<u32, String> {
         return Err("Automatic updates require the standard per-user Kitlane installation".into());
     }
     let mut command = std::process::Command::new(&staged.path);
-    command
-        .env_remove("TYPESAFE_API_KEY")
-        .env_remove("KITLANE_TYPESAFE_API_KEY")
-        .env_remove("KITLANE_UPDATE_SIGNING_KEY");
+    kitlane_core::agent::remove_credentials(&mut command);
     command
         .args([
             "/VERYSILENT",

@@ -15,6 +15,10 @@ mod worker;
 #[allow(dead_code)]
 mod ai_client;
 #[cfg(debug_assertions)]
+#[path = "../claude_client.rs"]
+#[allow(dead_code)]
+mod claude_client;
+#[cfg(debug_assertions)]
 #[path = "../maintenance_agent.rs"]
 #[allow(dead_code)]
 mod maintenance_agent;
@@ -33,7 +37,7 @@ mod preview {
         time::{Duration, Instant},
     };
 
-    const USAGE: &str = "ui-preview --page library|devices|settings|welcome|appearance|setup-device|setup-review|pair-service|pair-consent|pair-review|pair-done|sign-in --theme light|dark --state normal|empty|loading|error|long|reduced|details|automation|alternatives|ai-settings|filtered --width 480..4096 --height 360..2160 --output ABSOLUTE.png";
+    const USAGE: &str = "ui-preview --page library|devices|settings|welcome|appearance|setup-device|setup-review|pair-service|pair-consent|pair-review|pair-done|sign-in|assistant --theme light|dark --state normal|empty|loading|error|long|reduced|details|automation|alternatives|generated|ai-settings|filtered|many|install|chat|identify --width 480..4096 --height 360..2160 --output ABSOLUTE.png";
     const TIMEOUT: Duration = Duration::from_secs(15);
 
     #[derive(Debug, PartialEq)]
@@ -85,6 +89,7 @@ mod preview {
                 Some("pair-review") => 9,
                 Some("pair-done") => 10,
                 Some("sign-in") => 11,
+                Some("assistant") => 12,
                 _ => return Err("Unknown preview page. See --help for accepted pages.".into()),
             };
             let dark = match take("--theme")?.to_str() {
@@ -106,11 +111,16 @@ mod preview {
                     | "details"
                     | "automation"
                     | "alternatives"
+                    | "generated"
                     | "ai-settings"
                     | "filtered"
+                    | "many"
+                    | "install"
+                    | "chat"
+                    | "identify"
             ) {
                 return Err(
-                    "State must be normal, empty, loading, error, long, reduced, details, automation, alternatives, ai-settings, or filtered".into(),
+                    "State must be normal, empty, loading, error, long, reduced, details, automation, alternatives, generated, ai-settings, filtered, many, install, chat, or identify".into(),
                 );
             }
             let dimension = |value: OsString, name: &str, min: u32, max: u32| {
@@ -286,6 +296,10 @@ mod preview {
                         "long",
                         "ai-settings",
                         "filtered",
+                        "many",
+                        "install",
+                        "chat",
+                        "identify",
                     ] {
                         let mut args = args();
                         args[1] = page.into();

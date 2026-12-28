@@ -1,7 +1,7 @@
-use super::view::{caption, primary};
+use super::view::{caption, primary, wide};
 use super::*;
 use crate::theme::{self, Icon};
-use egui::{RichText, Vec2};
+use egui::RichText;
 
 impl KitlaneApp {
     pub(super) fn open_pairing(&mut self) {
@@ -9,7 +9,6 @@ impl KitlaneApp {
             return;
         }
         self.pairing = Some(PairingStep::Service);
-        self.sync.message = None;
     }
     fn close_pairing(&mut self) {
         self.pairing = None;
@@ -36,24 +35,23 @@ impl KitlaneApp {
             0.45 + 0.55 * ctx.animate_bool(egui::Id::new("pairing-enter"), true)
         };
         let p = theme::palette(self.dark);
-        let response=egui::Modal::new(egui::Id::new("device-pairing-wizard")).frame(egui::Frame::new().fill(p.surface).stroke(egui::Stroke::new(1.0,p.border)).corner_radius(16).inner_margin(if ctx.content_rect().width()<600.0{24}else{32})).show(ctx,|ui|{
-            ui.multiply_opacity(opacity);ui.set_width((ctx.content_rect().width()-96.0).clamp(240.0,500.0));
+        let response=egui::Modal::new(egui::Id::new("device-pairing-wizard")).frame(egui::Frame::new().fill(p.surface).stroke(egui::Stroke::new(1.0,p.border)).corner_radius(12).inner_margin(24)).show(ctx,|ui|{
+            ui.multiply_opacity(opacity);ui.set_width((ctx.content_rect().width()-96.0).clamp(240.0,440.0));
             egui::ScrollArea::vertical().animated(!self.settings.reduced_motion).max_height((ctx.content_rect().height()-220.0).max(100.0)).show(ui,|ui|{
-                ui.horizontal(|ui|{theme::icon(ui,Icon::Devices,24.0,p.info_text);ui.heading("Connect your devices");});ui.add_space(12.0);
+                ui.heading("Connect your devices");
                 if let Some(account)=&self.account {caption(ui,format!("Signed in as {}",account.email),p);}
                 let index=match step{PairingStep::Service=>1,PairingStep::Consent=>2,PairingStep::Review=>3,PairingStep::Done=>4};
                 ui.add_space(12.0);ui.add(egui::ProgressBar::new(index as f32/4.0).desired_height(4.0).fill(p.action));ui.add_space(24.0);
                 ui.add_enabled_ui(!self.sync.busy,|ui|match step{
                     PairingStep::Service=>{
-                        ui.label(RichText::new("Where would you like to start?").size(18.0));
+                        ui.label(RichText::new("Where would you like to start?").family(theme::semibold()));
                         caption(ui,"Sign in to the same Google account on both computers. Then create a code on one and enter it on the other.",p);ui.add_space(20.0);
                         let ready=self.worker.is_some();
-                        if ui.add_enabled(ready,primary("Create a pairing code",p,ready).min_size(Vec2::new(ui.available_width(),48.0))).clicked(){self.sync.creating_code=true;self.sync.generated=None;self.pairing=Some(PairingStep::Consent);self.send_sync(Command::GenerateCode);}
-                        ui.add_space(12.0);
-                        if ui.add_sized([ui.available_width(),48.0],egui::Button::new("Enter a code from another device")).clicked(){self.sync.creating_code=false;self.sync.code_input.zeroize();self.pairing=Some(PairingStep::Consent);}
+                        if wide(ui,ready,primary("Create a pairing code",p,ready)).clicked(){self.sync.creating_code=true;self.sync.generated=None;self.pairing=Some(PairingStep::Consent);self.send_sync(Command::GenerateCode);}
+                        if wide(ui,true,egui::Button::new("Enter a code from another device")).clicked(){self.sync.creating_code=false;self.sync.code_input.zeroize();self.pairing=Some(PairingStep::Consent);}
                     }
                     PairingStep::Consent if self.sync.creating_code=>{
-                        ui.label(RichText::new("Enter this code on your other computer").strong());ui.add_space(16.0);
+                        ui.label(RichText::new("Enter this code on your other computer").family(crate::theme::semibold()));ui.add_space(16.0);
                         if let Some(code)=&self.sync.generated{
                             let remaining=code.expires_at.saturating_sub(kitlane_account_client::now());
                             ui.label(RichText::new(format!("{}  {}",&code.code[..4],&code.code[4..])).monospace().size(32.0).color(if remaining>0{p.text}else{p.muted}));
@@ -63,8 +61,10 @@ impl KitlaneApp {
                             if ui.add_enabled(remaining>0,egui::Button::image_and_text(theme::icon_image(Icon::Copy,16.0,p.text),"Copy code")).clicked(){ctx.copy_text(code.code.clone());self.sync.message=Some("Code copied.".into());}
                         }
                         ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui|{
                         if ui.add_enabled(self.worker.is_some(),egui::Button::new("Create a new code")).clicked(){self.sync.generated=None;self.send_sync(Command::GenerateCode);}
                         if ui.add_enabled(self.worker.is_some(),egui::Button::new("Check connection")).clicked(){self.send_sync(Command::RefreshDevices);}
+                        });
                         caption(ui,"Pairing connects these devices. It does not share their app libraries.",p);
                     }
                     PairingStep::Consent=>{
@@ -73,13 +73,13 @@ impl KitlaneApp {
                         ui.add_space(14.0);caption(ui,"Codes have eight characters and expire after five minutes. Both devices must use the Google account shown above.",p);
                     }
                     PairingStep::Review=>{
-                        ui.label(RichText::new("Ready to connect").size(18.0));
+                        ui.label(RichText::new("Ready to connect").family(theme::semibold()));
                         caption(ui,"Your code will be used once to connect this computer to the other device on your account.",p);ui.add_space(20.0);
                         ui.label(RichText::new(&self.sync.code_input).monospace().size(24.0));ui.add_space(12.0);
                         caption(ui,"You can choose whether to share inventory after connecting.",p);
                     }
                     PairingStep::Done=>{
-                        theme::icon(ui,Icon::Shield,32.0,p.success_text);ui.heading("Your devices are connected");
+                        theme::icon(ui,Icon::Shield,32.0,p.success_text);ui.label(RichText::new("Your devices are connected").size(16.0).family(theme::semibold()));
                         caption(ui,"Pairing is complete. Inventory is shared only when you choose Sync.",p);ui.add_space(20.0);
                         theme::toggle(ui,&mut self.sync.consent,"Share my app inventory with paired devices on this account");
                         if self.snapshot.is_none(){ui.add_space(12.0);if ui.button("Scan this computer").clicked(){self.scan();}}
@@ -91,14 +91,15 @@ impl KitlaneApp {
                 if let Some(message)=&self.sync.message{ui.add_space(12.0);ui.label(message);}
             });
             ui.add_space(24.0);
-            ui.horizontal(|ui|{
-                if ui.add_enabled(!self.sync.busy,egui::Button::new(if step==PairingStep::Done{"Done"}else{"Cancel"})).clicked(){self.close_pairing();}
-                if step!=PairingStep::Service&&step!=PairingStep::Done&&ui.add_enabled(!self.sync.busy,egui::Button::new("Back")).clicked(){self.pairing=Some(PairingStep::Service);}
+            // Main action on the right edge, then Back, then Cancel.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                 match step{
                     PairingStep::Consent if !self.sync.creating_code=>{let ready=self.pairing_ready();if ui.add_enabled(ready,primary("Continue",p,ready)).clicked(){self.pairing=Some(PairingStep::Review);}}
                     PairingStep::Review=>{let ready=self.pairing_ready();if ui.add_enabled(ready,primary("Connect device",p,ready)).clicked(){let code=zeroize::Zeroizing::new(std::mem::take(&mut self.sync.code_input));self.send_sync(Command::PairCode{code});}}
                     _=>{}
                 }
+                if step!=PairingStep::Service&&step!=PairingStep::Done&&ui.add_enabled(!self.sync.busy,egui::Button::new("Back")).clicked(){self.pairing=Some(PairingStep::Service);}
+                if ui.add_enabled(!self.sync.busy,egui::Button::new(if step==PairingStep::Done{"Done"}else{"Cancel"})).clicked(){self.close_pairing();}
             });
         });
         if response.should_close() && !self.sync.busy {

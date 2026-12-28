@@ -24,6 +24,10 @@ class ImportTests(unittest.TestCase):
             CREATE TABLE norm_publishers2(norm_publisher TEXT, package INTEGER);
             INSERT INTO norm_names2 VALUES ('example',1), ('other',2);
             INSERT INTO norm_publishers2 VALUES ('vendor',1), ('vendor',2);
+            CREATE TABLE pfns2(pfn TEXT, package INTEGER);
+            INSERT INTO pfns2 VALUES ('Vendor.Example_abcdefghjk123',1),
+                                     ('vendor.shared_abcdefghjk123',1), ('Vendor.Shared_abcdefghjk123',2),
+                                     ('not a family',2), ('vendor.short_abc',2);
         """)
 
     def test_exact_codes_are_sorted_and_ambiguous_case_variants_are_omitted(self):
@@ -48,6 +52,17 @@ class ImportTests(unittest.TestCase):
         self.database.execute("UPDATE metadata SET value = '3' WHERE name = 'majorVersion'")
         with self.assertRaisesRegex(ValueError, "Unsupported"):
             importer["build_index"](self.database, "0" * 64, "2026-10-15")
+
+    def test_only_inspected_minor_schemas_are_accepted(self):
+        self.database.execute("UPDATE metadata SET value = '1' WHERE name = 'minorVersion'")
+        self.assertEqual(importer["build_index"](self.database, "0" * 64, "2026-11-28")["schema_version"], 3)
+        self.database.execute("UPDATE metadata SET value = '2' WHERE name = 'minorVersion'")
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
+            importer["build_index"](self.database, "0" * 64, "2026-11-28")
+
+    def test_package_families_are_exact_lowercase_and_ambiguous_families_are_omitted(self):
+        index = importer["build_index"](self.database, "0" * 64, "2026-11-28")
+        self.assertEqual(index["families"], [("vendor.example_abcdefghjk123", 0)])
 
     def test_invalid_archive_never_replaces_existing_catalog(self):
         with tempfile.TemporaryDirectory() as directory:

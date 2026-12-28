@@ -13,6 +13,10 @@ use crate::{
 };
 
 const BUNDLED: &str = include_str!("../catalog/alternatives.json");
+/// Reviewed entries; each must be individually sourced, so growth stays modest.
+const MAX_PRODUCTS: usize = 128;
+/// One score question per eligible candidate is sent in a single request.
+const MAX_PER_CATEGORY: usize = 12;
 const LEVELS: [&str; 3] = [
     "Not a suitable alternative: the documented capabilities fail the requested purpose, contradict the user's priorities, or there is insufficient evidence.",
     "A plausible alternative for the requested purpose, but documented capabilities leave a meaningful user requirement uncertain or require a workflow compromise.",
@@ -89,11 +93,19 @@ struct Document {
 }
 
 fn catalog() -> Result<Vec<Candidate>, SuggestionError> {
-    let doc: Document =
-        serde_json::from_str(BUNDLED).map_err(|_| SuggestionError::InvalidCatalog)?;
+    parse_catalog(BUNDLED)
+}
+
+fn parse_catalog(json: &str) -> Result<Vec<Candidate>, SuggestionError> {
+    let doc: Document = serde_json::from_str(json).map_err(|_| SuggestionError::InvalidCatalog)?;
     let mut ids = HashSet::new();
+    let mut per_category: BTreeMap<&str, usize> = BTreeMap::new();
+    for candidate in &doc.products {
+        *per_category.entry(candidate.category.as_str()).or_default() += 1;
+    }
     if doc.schema_version != 1
-        || doc.products.len() > 64
+        || doc.products.len() > MAX_PRODUCTS
+        || per_category.values().any(|count| *count > MAX_PER_CATEGORY)
         || doc.products.iter().any(|c| {
             !ids.insert(&c.product_id)
                 || c.product_id.is_empty()
@@ -104,7 +116,7 @@ fn catalog() -> Result<Vec<Candidate>, SuggestionError> {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
                 || !valid_text(&c.name, 160)
                 || !valid_text(&c.publisher, 160)
-                || c.category.is_empty()
+                || !CATEGORIES.iter().any(|(id, _)| *id == c.category)
                 || c.platforms.is_empty()
                 || c.facts.is_empty()
                 || c.evidence.is_empty()
@@ -302,7 +314,7 @@ impl Evaluation {
     }
 }
 
-const CATEGORIES: [(&str, &str); 16] = [
+const CATEGORIES: [(&str, &str); 22] = [
     ("browser", "Web browsing and browser extensions"),
     ("editor", "Text and software source code editing"),
     ("media", "Playing existing audio and video files"),
@@ -342,6 +354,21 @@ const CATEGORIES: [(&str, &str); 16] = [
     (
         "audio",
         "Audio recording, waveform editing and sound production",
+    ),
+    ("email", "Desktop email clients with calendar and contacts"),
+    (
+        "file-transfer",
+        "FTP, SFTP, WebDAV and cloud storage file transfer clients",
+    ),
+    ("remote-desktop", "Remote desktop access and remote support"),
+    ("terminal", "Terminal emulators for command-line shells"),
+    (
+        "database",
+        "Graphical SQL database clients and management tools",
+    ),
+    (
+        "screenshot",
+        "Screen capture, annotation and screenshot sharing",
     ),
 ];
 
@@ -513,8 +540,9 @@ mod tests {
         let c = candidates(&app, &Preferences::default(), Platform::Linux).unwrap();
         assert_eq!(
             c.iter().map(|c| c.product_id.as_str()).collect::<Vec<_>>(),
-            ["vscodium"]
+            ["vscodium", "sublime-text", "geany"]
         );
+        assert!(c.iter().all(|c| c.platforms.contains(&Platform::Linux)));
     }
     #[test]
     fn unknown_source_abstains() {
@@ -615,6 +643,12 @@ mod tests {
             "video",
             "passwords",
             "audio",
+            "email",
+            "file-transfer",
+            "remote-desktop",
+            "terminal",
+            "database",
+            "screenshot",
         ] {
             let e =
                 Evaluation::prepare_category(&app, &prefs, Platform::Windows, category).unwrap();
@@ -628,7 +662,33 @@ mod tests {
             Evaluation::prepare_category(&app, &prefs, Platform::Linux, "search"),
             Err(SuggestionError::NoCandidates)
         ));
-        assert!(catalog().unwrap().len() >= 40);
+        assert!(catalog().unwrap().len() >= 77);
+    }
+
+    #[test]
+    fn catalog_rejects_unrouted_categories_and_oversized_sets() {
+        let original: Value = serde_json::from_str(BUNDLED).unwrap();
+        let every_category_used = CATEGORIES.iter().all(|(id, _)| {
+            original["products"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["category"] == *id)
+        });
+        assert!(every_category_used);
+        let parse = |doc: &Value| parse_catalog(&doc.to_string());
+        assert!(parse(&original).is_ok());
+        let mut typo = original.clone();
+        typo["products"][0]["category"] = "browsers".into();
+        assert!(parse(&typo).is_err());
+        let mut crowded = original.clone();
+        let first = crowded["products"][0].clone();
+        for n in 0..MAX_PER_CATEGORY {
+            let mut extra = first.clone();
+            extra["product_id"] = format!("extra-{n}").into();
+            crowded["products"].as_array_mut().unwrap().push(extra);
+        }
+        assert!(parse(&crowded).is_err());
     }
 
     #[test]

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::{InstalledApp, InventorySource, Platform};
 
 mod providers;
+pub mod search;
 mod winget;
 
 const BUNDLED: &str = include_str!("../catalog/products.json");
@@ -75,6 +76,7 @@ pub enum AssociationSource {
     Curated,
     WingetProductCode,
     WingetMetadata,
+    WingetPackageFamily,
     HomebrewBundle,
     FlathubId,
 }
@@ -93,9 +95,75 @@ impl AssociationSource {
             Self::Curated => "Curated catalog metadata",
             Self::WingetProductCode => "WinGet product identifier",
             Self::WingetMetadata => "WinGet name and publisher metadata",
+            Self::WingetPackageFamily => "WinGet MSIX package family name",
             Self::HomebrewBundle => "Homebrew bundle identifier",
             Self::FlathubId => "Flathub application identifier",
         }
+    }
+}
+
+/// Package managers Kitlane can name as an install source for one OS family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageManager {
+    Winget,
+    Homebrew,
+    Flathub,
+}
+
+impl PackageManager {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Winget => "WinGet",
+            Self::Homebrew => "Homebrew",
+            Self::Flathub => "Flathub",
+        }
+    }
+
+    pub fn platform(self) -> Platform {
+        match self {
+            Self::Winget => Platform::Windows,
+            Self::Homebrew => Platform::Macos,
+            Self::Flathub => Platform::Linux,
+        }
+    }
+
+    pub fn for_platform(platform: Platform) -> Self {
+        match platform {
+            Platform::Windows => Self::Winget,
+            Platform::Macos => Self::Homebrew,
+            Platform::Linux => Self::Flathub,
+        }
+    }
+
+    fn from_label(label: &str) -> Option<Self> {
+        [Self::Winget, Self::Homebrew, Self::Flathub]
+            .into_iter()
+            .find(|manager| manager.label() == label)
+    }
+}
+
+/// One catalog package for a target OS family. It names a candidate for an
+/// explicit, user-confirmed install; it does not authorize or verify one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallTarget {
+    pub manager: PackageManager,
+    /// WinGet PackageIdentifier, Homebrew cask token or Flathub application ID.
+    pub id: String,
+    pub url: String,
+}
+
+impl InstallTarget {
+    /// Identifiers become discrete process arguments; reject anything that
+    /// could be read as an option or path.
+    pub fn valid_id(id: &str) -> bool {
+        valid_text(id, 128)
+            && !id.starts_with(['-', '.'])
+            && !id.contains("..")
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-+@".contains(&c))
     }
 }
 
@@ -106,6 +174,35 @@ impl Product {
             Platform::Macos => 1,
             Platform::Linux => 2,
         }]
+    }
+
+    /// Resolves exactly one package for `platform` from catalog package
+    /// references. Abstains when availability is not `Available` (curated
+    /// restrictions win), when no package exists, or when several distinct
+    /// packages exist for that manager. Never guesses from names.
+    pub fn install_target(&self, platform: Platform) -> Option<InstallTarget> {
+        if self.support(platform).availability != Availability::Available {
+            return None;
+        }
+        let manager = PackageManager::for_platform(platform);
+        let mut found: Option<&PackageReference> = None;
+        for package in &self.packages {
+            if PackageManager::from_label(&package.manager) != Some(manager) {
+                continue;
+            }
+            match found {
+                Some(previous) if previous.id != package.id => return None,
+                _ => found = Some(package),
+            }
+        }
+        let package = found?;
+        (InstallTarget::valid_id(&package.id) && valid_https_url(&package.url)).then(|| {
+            InstallTarget {
+                manager,
+                id: package.id.clone(),
+                url: package.url.clone(),
+            }
+        })
     }
 }
 
@@ -338,6 +435,9 @@ impl Catalog {
         if app.source == InventorySource::Flatpak {
             return self.match_provider(app);
         }
+        if app.source == InventorySource::WindowsMsix {
+            return self.match_family(app);
+        }
         if app.source != InventorySource::WindowsRegistry {
             return MatchOutcome::Unknown(UnknownReason::UnsupportedInventorySource);
         }
@@ -358,6 +458,20 @@ impl Catalog {
         }
     }
 
+    /// MSIX apps match only an exact, unambiguous WinGet package family name.
+    /// Display names and publishers are never compared for this source.
+    fn match_family(&self, app: &InstalledApp) -> MatchOutcome {
+        let Some(family) = app.native_id.as_deref() else {
+            return MatchOutcome::Unknown(UnknownReason::MissingNativeId);
+        };
+        match self.winget.and_then(|index| index.find_family(family)) {
+            Some((id, name)) => {
+                self.winget_product(app, id, name, AssociationSource::WingetPackageFamily)
+            }
+            None => MatchOutcome::Unknown(UnknownReason::UnrecognizedMetadata),
+        }
+    }
+
     fn match_winget(&self, app: &InstalledApp) -> MatchOutcome {
         let by_code = self
             .winget
@@ -373,6 +487,16 @@ impl Catalog {
         }) else {
             return MatchOutcome::Unknown(UnknownReason::UnrecognizedMetadata);
         };
+        self.winget_product(app, id, name, association)
+    }
+
+    fn winget_product(
+        &self,
+        app: &InstalledApp,
+        id: &str,
+        name: &str,
+        association: AssociationSource,
+    ) -> MatchOutcome {
         let mut product = if let Some(curated) = self
             .products
             .iter()
@@ -436,6 +560,12 @@ impl Catalog {
         };
         MatchOutcome::Matched(Box::new(product))
     }
+}
+
+/// ASCII `<name>_<publisher hash>` MSIX package family name, any case.
+#[cfg(any(windows, test))]
+pub(crate) fn valid_package_family(family: &str) -> bool {
+    family.is_ascii() && winget::valid_family(&family.to_ascii_lowercase())
 }
 
 /// Share only catalog-recognized registration identifiers, never arbitrary registry keys.
@@ -518,6 +648,44 @@ fn valid_date(date: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn install_target_requires_one_valid_package_and_available_support() {
+        let catalog = Catalog::bundled().unwrap();
+        let app = InstalledApp {
+            id: "vlc".into(),
+            name: "VLC media player".into(),
+            publisher: Some("VideoLAN".into()),
+            version: None,
+            scope: crate::model::InstallScope::User,
+            source: InventorySource::WindowsRegistry,
+            native_id: None,
+            origin: None,
+        };
+        let MatchOutcome::Matched(mut product) = catalog.match_app(&app) else {
+            panic!("VLC should match");
+        };
+        let windows = product.install_target(Platform::Windows).unwrap();
+        assert_eq!(
+            (windows.manager, windows.id.as_str()),
+            (PackageManager::Winget, "VideoLAN.VLC")
+        );
+        // A second, different package for the same manager is ambiguous.
+        product.packages.push(PackageReference {
+            manager: "Homebrew".into(),
+            id: "vlc-nightly".into(),
+            url: "https://formulae.brew.sh/cask/vlc-nightly".into(),
+        });
+        assert!(product.install_target(Platform::Macos).is_none());
+        // Curated or evidence-based restrictions win over package listings.
+        product.platforms[2].availability = Availability::Unknown;
+        assert!(product.install_target(Platform::Linux).is_none());
+        for bad in ["-x", "--force", "../x", ".hidden", "a b", "a/b", "a;b", ""] {
+            assert!(!InstallTarget::valid_id(bad), "{bad}");
+        }
+        assert!(InstallTarget::valid_id("Notepad++.Notepad++"));
+        assert!(InstallTarget::valid_id("org.videolan.VLC"));
+    }
+
     use super::*;
     use crate::model::InstallScope;
 
@@ -838,6 +1006,88 @@ mod tests {
         assert_eq!(
             catalog.match_app(&app("VLC media player\n", Some("VideoLAN"))),
             MatchOutcome::Unknown(UnknownReason::InvalidMetadata)
+        );
+    }
+
+    #[test]
+    fn msix_apps_match_only_exact_unambiguous_package_family_names() {
+        let catalog = Catalog::bundled().unwrap();
+        let mut store = app("Windows Terminal", Some("Microsoft Corporation"));
+        store.source = InventorySource::WindowsMsix;
+        assert_eq!(
+            catalog.match_app(&store),
+            MatchOutcome::Unknown(UnknownReason::MissingNativeId)
+        );
+        store.native_id = Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe".into());
+        let MatchOutcome::Matched(terminal) = catalog.match_app(&store) else {
+            panic!("exact WinGet package family must match");
+        };
+        assert_eq!(terminal.id, "winget:Microsoft.WindowsTerminal");
+        assert_eq!(terminal.association, AssociationSource::WingetPackageFamily);
+        assert_eq!(
+            terminal.install_target(Platform::Windows).map(|t| t.id),
+            Some("Microsoft.WindowsTerminal".into())
+        );
+        store.native_id = Some("Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe".into());
+        let MatchOutcome::Matched(preview) = catalog.match_app(&store) else {
+            panic!("preview has its own package family");
+        };
+        assert_eq!(preview.id, "winget:Microsoft.WindowsTerminal.Preview");
+        for family in [
+            // Shared by stable Firefox and ESR packages upstream: ambiguous.
+            "Mozilla.MozillaFirefox_gmpnhwe7bv608",
+            "Microsoft.WindowsTerminal_8wekyb3d8bbwf",
+            "Microsoft.WindowsTerminal",
+            "Unknown.App_abcdefghjk123",
+        ] {
+            store.native_id = Some(family.into());
+            assert_eq!(
+                catalog.match_app(&store),
+                MatchOutcome::Unknown(UnknownReason::UnrecognizedMetadata),
+                "{family}"
+            );
+        }
+        // A family name observed through another source never matches as a family.
+        let mut registry = app("Unrelated label", Some("Unrelated"));
+        registry.native_id = Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe".into());
+        assert!(!matches!(
+            catalog.match_app(&registry),
+            MatchOutcome::Matched(product) if product.association == AssociationSource::WingetPackageFamily
+        ));
+    }
+
+    #[test]
+    fn homepage_verified_winget_links_share_identity_without_merging_channels() {
+        let catalog = Catalog::bundled().unwrap();
+        let mut linux = app("Thunderbird", None);
+        linux.source = InventorySource::Flatpak;
+        linux.native_id = Some("org.mozilla.thunderbird/x86_64/stable".into());
+        let MatchOutcome::Matched(thunderbird) = catalog.match_app(&linux) else {
+            panic!("Flathub Thunderbird must be recognized");
+        };
+        assert_eq!(thunderbird.id, "winget:Mozilla.Thunderbird");
+        for (platform, id) in [
+            (Platform::Windows, "Mozilla.Thunderbird"),
+            (Platform::Linux, "org.mozilla.thunderbird"),
+        ] {
+            assert_eq!(
+                thunderbird.install_target(platform).map(|t| t.id),
+                Some(id.into())
+            );
+        }
+        linux.native_id = Some("org.mozilla.thunderbird_esr/x86_64/stable".into());
+        let MatchOutcome::Matched(esr) = catalog.match_app(&linux) else {
+            panic!("ESR is a separate Flathub application");
+        };
+        assert_ne!(esr.id, thunderbird.id);
+        linux.native_id = Some("com.logseq.Logseq/x86_64/stable".into());
+        let MatchOutcome::Matched(logseq) = catalog.match_app(&linux) else {
+            panic!("Flathub Logseq must be recognized");
+        };
+        assert_eq!(logseq.id, "winget:Logseq.Logseq");
+        assert_eq!(
+            logseq.install_target(Platform::Windows).map(|t| t.id),
+            Some("Logseq.Logseq".into())
         );
     }
 

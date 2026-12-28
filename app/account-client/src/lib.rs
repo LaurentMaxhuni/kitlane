@@ -43,6 +43,16 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl Error {
+    /// The service could not be reached or answered abnormally. The saved login may still be
+    /// good, so these never sign the user out.
+    pub fn is_temporary(self) -> bool {
+        matches!(
+            self,
+            Self::Network | Self::RateLimited | Self::InvalidResponse
+        )
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +82,9 @@ impl Drop for Credentials {
         self.refresh_token.zeroize();
     }
 }
+
+/// Wire name of `InventorySource::WindowsMsix`.
+const MSIX_WIRE: &str = "windows_msix";
 
 pub struct Client {
     http: Http,
@@ -241,7 +254,15 @@ impl Client {
                 self.vault.delete(&self.key).map_err(|_| Error::Vault)?;
                 Ok(None)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                // Keep the login for a later retry, but force a refresh before any use.
+                self.credentials = e.is_temporary().then(|| {
+                    let mut unverified = credentials;
+                    unverified.expires_at = 0;
+                    unverified
+                });
+                Err(e)
+            }
         }
     }
     fn ensure(&mut self) -> Result<(), Error> {
@@ -257,7 +278,9 @@ impl Client {
                     return Err(Error::Unauthorized);
                 }
                 Err(error) => {
-                    self.credentials = None;
+                    if !error.is_temporary() {
+                        self.credentials = None;
+                    }
                     return Err(error);
                 }
             }
@@ -290,6 +313,23 @@ impl Client {
     }
     pub fn maintain_session(&mut self) -> Result<(), Error> {
         self.ensure()
+    }
+    /// Account of the current or saved login, even while the service is unreachable.
+    pub fn account(&self) -> Option<Account> {
+        self.credentials.as_ref().map(|c| c.account.clone())
+    }
+    /// Unpairs one device from this computer and returns the remaining devices.
+    pub fn remove_device(&mut self, id: &str) -> Result<Vec<DeviceInfo>, Error> {
+        let target = DeviceInfo {
+            id: id.into(),
+            ..self.device.clone()
+        };
+        if id == self.device.id || target.validate().is_err() {
+            return Err(Error::InvalidResponse);
+        }
+        self.ensure()?;
+        self.request(Method::DELETE, &format!("/v2/devices/{id}"), None, true)?;
+        self.devices()
     }
     pub fn session_valid(&self) -> bool {
         self.credentials
@@ -382,12 +422,30 @@ impl Client {
             Self::decode(self.request(Method::GET, "/v2/devices", None, true)?, 65536)?;
         self.validate_devices(result.devices)
     }
+    /// Whether the account service accepts MSIX/Store records. Services that
+    /// predate the `/v2/inventory/sources` capability reject unknown sources,
+    /// so any failure here means "not accepted" and those records stay local.
+    fn accepts_msix(&self) -> bool {
+        #[derive(Deserialize)]
+        struct Sources {
+            sources: Vec<String>,
+        }
+        self.request(Method::GET, "/v2/inventory/sources", None, false)
+            .and_then(|response| Self::decode::<Sources>(response, 4096))
+            .is_ok_and(|found| {
+                found.sources.len() <= 32 && found.sources.iter().any(|s| s == MSIX_WIRE)
+            })
+    }
     pub fn sync(&mut self, snapshot: &InventorySnapshot) -> Result<Vec<InventorySnapshot>, Error> {
         self.ensure()?;
         if snapshot.device.id != self.device.id || snapshot.validate().is_err() {
             return Err(Error::InvalidResponse);
         }
-        let value = serde_json::to_value(snapshot).map_err(|_| Error::InvalidResponse)?;
+        let mut upload = snapshot.clone();
+        if !self.accepts_msix() {
+            upload.apps.retain(|app| app.source.is_legacy_wire());
+        }
+        let value = serde_json::to_value(&upload).map_err(|_| Error::InvalidResponse)?;
         if value.to_string().len() > 4 * 1024 * 1024 {
             return Err(Error::InvalidResponse);
         }
@@ -397,8 +455,14 @@ impl Client {
         struct Peers {
             peers: Vec<InventorySnapshot>,
         }
+        // Services strip records older builds cannot decode unless asked.
         let peers: Peers = Self::decode(
-            self.request(Method::GET, "/v2/inventory", None, true)?,
+            self.request(
+                Method::GET,
+                &format!("/v2/inventory?sources={MSIX_WIRE}"),
+                None,
+                true,
+            )?,
             16 * 1024 * 1024,
         )?;
         if peers.peers.len() > 128

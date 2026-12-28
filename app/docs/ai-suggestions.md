@@ -18,10 +18,15 @@ errors. In-memory owned key strings use `Zeroizing`.
 
 ## How suggestions work
 
-The bundled `core/catalog/alternatives.json` contains 40 reviewed desktop products
-across 16 categories: browsers, code editors, media players, notes, office suites,
+The bundled `core/catalog/alternatives.json` contains 77 reviewed desktop products
+across 22 categories: browsers, code editors, media players, notes, office suites,
 PDF, CAD/3D, archives, search/utilities, messaging, Git clients, containers, image
-editing, video editing, password managers and audio editing. Each entry contains
+editing, video editing, password managers, audio editing, email, file transfer,
+remote desktop, terminals, database clients and screenshots. The 37 entries added
+on 2026-11-28 cite official pages fetched that day; capabilities, platforms and
+license claims are limited to what those pages state, so some entries list fewer
+platforms than the vendor may support. The catalog allows at most 128 entries and
+12 per category, and every entry's category must be a routable category. Each entry contains
 official source links, a review date, desktop platform information and narrowly
 stated capabilities. Free means the desktop application or free tier; optional
 services and advanced features may require payment. Open source refers to the

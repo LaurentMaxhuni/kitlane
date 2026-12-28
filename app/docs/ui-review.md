@@ -1,5 +1,11 @@
 # Native UI review
 
+## Audit regression fixtures — 2026-10-26
+
+`--page pair-consent --state generated` renders a synthetic, unexpired generated code; `pair-review --state normal` renders an entered code. Check both themes for readable glyphs. Devices `error` and `loading` now exercise sync feedback with a paired peer; `long` exercises a long peer name. Worker actions remain disabled.
+
+Run automated captures using `Start-Process -WindowStyle Hidden`, with stdout/stderr redirected to files, to avoid interrupting desktop use. Wait for completion and check the exit code. Font-width, compact first-row/publisher visibility, search-count clipping, device retry clicks and Library wheel scrolling have headless regression coverage in the Rust tests.
+
 `ui-preview` renders the actual Kitlane egui shell in a native eframe window using sanitized fixtures. It is available only in debug builds. It does not construct the production app, start inventory workers, read a vault, or connect to sync services.
 
 Run from `app` with an absolute PNG output path. Create the output directory first:
@@ -48,3 +54,13 @@ Reviewed native Windows fixture captures of appearance choices, setup inputs, pa
 Appearance radio cards now accept clicks across their whole surface, expose their selected radio state to accessibility, and support keyboard activation. A regression test reproduced ignored clicks in card padding before the fix and verifies mouse and Space activation afterward. AI forms use the shared square checkboxes and padded, labelled inputs. Library search has an explicit label, a focus outline, and a reset action for empty filtered results. Settings groups appearance and motion, library preferences, updates, AI, and account/privacy; update selection has a bounded scroll area and activity uses readable status labels.
 
 Workspace tests, formatting, and Clippy with warnings denied passed on Windows. Fixture rendering disables worker-dependent actions; live AI requests, installing updates, and account changes were not exercised in this visual pass. Interactive macOS/Linux review remains pending.
+
+## Layout rebuild, 2026-12-27
+
+The Library is one full-height list with a lane per operating system: a check, a cross or a question mark, with this computer's lane tinted. Marks with evidence link to their source. Selecting a row opens details beside the list from 1080 px, and in place of it below that. Settings uses name and control columns instead of cards. Devices scrolls as one page; compatibility notes sit under each proposal.
+
+Emphasis uses Inter at weight 600 (`theme::semibold`), because egui's `strong()` changes only colour. Page scrollbars sit in the window gutter and scroll fades are off. Tests cover name alignment, the Library footer fitting without page scroll, row selection and font weight.
+
+The install confirmation scrolls above fixed buttons. New preview states cover it (`install`), a mostly unmatched library (`many`), the assistant chat (`chat`) and AI identification (`identify`).
+
+Reviewed native Windows preview captures of every page in both themes at 1200×780, plus main pages at 480 px and 800 px. macOS/Linux rendering has not been reviewed.

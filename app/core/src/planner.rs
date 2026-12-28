@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    catalog::{Availability, Catalog, MatchOutcome},
+    catalog::{Availability, Catalog, InstallTarget, MatchOutcome},
     model::{DeviceInfo, InstalledApp, InventorySnapshot, InventorySource, Platform},
 };
 
@@ -40,6 +40,9 @@ pub struct PlanEntry {
     pub reason: String,
     /// Sorted, unique peer device UUIDs; callers resolve display names separately.
     pub source_devices: Vec<String>,
+    /// Single unambiguous catalog package for the target OS, only for
+    /// `ReviewRequired`. A candidate for explicit user-confirmed install.
+    pub install: Option<InstallTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,7 +62,7 @@ fn observation(
     app: &InstalledApp,
 ) -> MatchOutcome {
     let source_platform = match app.source {
-        InventorySource::WindowsRegistry => Some(Platform::Windows),
+        InventorySource::WindowsRegistry | InventorySource::WindowsMsix => Some(Platform::Windows),
         InventorySource::MacosBundle => Some(Platform::Macos),
         InventorySource::Flatpak => Some(Platform::Linux),
         InventorySource::Manual => None,
@@ -133,7 +136,8 @@ pub fn build_plan(
                         if target_unknown && status == PlanStatus::ReviewRequired {
                             reason.push_str(" Unknown identities on target may already be this product; check possible duplicates.");
                         }
-                        PlanEntry { product_id: Some(product.id.clone()), name: product.name.clone(), status, reason, source_devices: Vec::new() }
+                        let install = (status == PlanStatus::ReviewRequired).then(|| product.install_target(target.device.platform)).flatten();
+                        PlanEntry { product_id: Some(product.id.clone()), name: product.name.clone(), status, reason, source_devices: Vec::new(), install }
                     });
                     entry.source_devices.push(peer.device.id.clone());
                 }
@@ -147,6 +151,7 @@ pub fn build_plan(
                             reason.label()
                         ),
                         source_devices: vec![peer.device.id.clone()],
+                        install: None,
                     };
                     // App IDs are scoped to devices. Names never merge unknown identities.
                     unknown
@@ -208,6 +213,40 @@ mod tests {
     }
 
     #[test]
+    fn review_candidates_resolve_one_package_for_the_target_os() {
+        use crate::catalog::PackageManager;
+        let catalog = Catalog::bundled().unwrap();
+        let peers = [snapshot(2, Platform::Windows, vec![vlc()])];
+        for (platform, manager, id) in [
+            (Platform::Macos, PackageManager::Homebrew, "vlc"),
+            (Platform::Linux, PackageManager::Flathub, "org.videolan.VLC"),
+        ] {
+            let plan = build_plan(&catalog, &snapshot(1, platform, vec![]), &peers).unwrap();
+            let install = plan[0].install.as_ref().expect("install target");
+            assert_eq!((install.manager, install.id.as_str()), (manager, id));
+            assert!(install.url.starts_with("https://"));
+        }
+        // Already present and unavailable entries never carry an install target.
+        let present = build_plan(
+            &catalog,
+            &snapshot(1, Platform::Windows, vec![vlc()]),
+            &[snapshot(2, Platform::Windows, vec![vlc()])],
+        )
+        .unwrap();
+        assert_eq!(present[0].status, PlanStatus::AlreadyPresent);
+        assert!(present[0].install.is_none());
+        let notepad = windows_app("npp", "Notepad++ (64-bit x64)", "Notepad++ Team");
+        let unavailable = build_plan(
+            &catalog,
+            &snapshot(1, Platform::Macos, vec![]),
+            &[snapshot(2, Platform::Windows, vec![notepad])],
+        )
+        .unwrap();
+        assert_eq!(unavailable[0].status, PlanStatus::Unavailable);
+        assert!(unavailable[0].install.is_none());
+    }
+
+    #[test]
     fn deduplicates_review_candidates_across_peers_deterministically() {
         let catalog = Catalog::bundled().unwrap();
         let target = snapshot(1, Platform::Macos, vec![]);
@@ -254,6 +293,38 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn msix_observations_count_only_on_windows_devices() {
+        let catalog = Catalog::bundled().unwrap();
+        let store = InstalledApp {
+            id: "store-terminal".into(),
+            name: "Windows Terminal".into(),
+            publisher: Some("Microsoft Corporation".into()),
+            version: None,
+            scope: InstallScope::User,
+            source: InventorySource::WindowsMsix,
+            native_id: Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe".into()),
+            origin: None,
+        };
+        let windows = snapshot(1, Platform::Windows, vec![store.clone()]);
+        assert!(matches!(
+            observation(&catalog, &windows, &store),
+            MatchOutcome::Matched(product) if product.id == "winget:Microsoft.WindowsTerminal"
+        ));
+        let mislabeled = snapshot(2, Platform::Linux, vec![store.clone()]);
+        assert!(matches!(
+            observation(&catalog, &mislabeled, &store),
+            MatchOutcome::Unknown(crate::catalog::UnknownReason::UnsupportedInventorySource)
+        ));
+        let plan = build_plan(
+            &catalog,
+            &windows,
+            &[snapshot(3, Platform::Windows, vec![store])],
+        )
+        .unwrap();
+        assert_eq!(plan[0].status, PlanStatus::AlreadyPresent);
     }
 
     #[test]

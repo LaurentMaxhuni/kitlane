@@ -35,6 +35,9 @@ impl std::error::Error for InventoryError {}
 
 /// Scan platform application observations. Never installs or updates programs.
 /// Partial access failures produce warnings; complete access failure is an error.
+/// On Windows this is the uninstall registry only: program-update verification
+/// depends on that exact coverage. Library scans use [`scan_with_icons`], which
+/// also reads current-user MSIX packages.
 pub fn scan(device: DeviceInfo) -> Result<InventorySnapshot, InventoryError> {
     device.validate().map_err(InventoryError::InvalidDevice)?;
     #[cfg(windows)]
@@ -74,6 +77,7 @@ pub struct LocalInventory {
     pub icons: Vec<LocalIconSource>,
 }
 
+/// Library scan. On Windows: uninstall registry plus current-user MSIX packages.
 pub fn scan_with_icons(device: DeviceInfo) -> Result<LocalInventory, InventoryError> {
     #[cfg(windows)]
     {
@@ -102,6 +106,47 @@ mod records {
     #[cfg(windows)]
     pub(super) const MAX_KEYS: usize = 40_000;
     pub(super) const COVERAGE: &str = "Coverage: current-user and machine uninstall registry only. MSIX/Store apps, portable apps, other users, and unregistered apps are not scanned; registry entries may be stale.";
+    pub(super) const LIBRARY_COVERAGE: &str = "Coverage: current-user and machine uninstall registry plus current-user MSIX/Store packages. Portable apps, other users, and unregistered apps are not scanned; registry entries may be stale.";
+
+    /// Adds MSIX observations to a registry snapshot. A failed MSIX query keeps
+    /// the registry-only coverage warning and explains the gap.
+    pub(super) fn merge_msix(
+        snapshot: &mut InventorySnapshot,
+        msix: Result<crate::inventory_msix::Outcome, String>,
+    ) -> Result<(), InventoryError> {
+        let outcome = match msix {
+            Ok(outcome) => outcome,
+            Err(message) => {
+                warn(&mut snapshot.warnings, message);
+                return Ok(());
+            }
+        };
+        if snapshot.apps.len() + outcome.apps.len() > MAX_APPS {
+            return Err(InventoryError::LimitExceeded);
+        }
+        for warning in &mut snapshot.warnings {
+            if warning == COVERAGE {
+                *warning = LIBRARY_COVERAGE.into();
+            }
+        }
+        if outcome.malformed > 0 {
+            warn(
+                &mut snapshot.warnings,
+                format!(
+                    "{} MSIX packages with unreadable or malformed metadata were skipped.",
+                    outcome.malformed
+                ),
+            );
+        }
+        snapshot.apps.extend(outcome.apps);
+        snapshot.apps.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.id.cmp(&b.id))
+        });
+        snapshot.validate().map_err(InventoryError::InvalidSnapshot)
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum View {
@@ -532,6 +577,44 @@ mod records {
         }
 
         #[test]
+        fn msix_observations_merge_with_registry_and_failures_stay_visible() {
+            use crate::inventory_msix::{Record, applications as msix};
+            use crate::model::{DeviceInfo, Platform};
+            let mut snapshot = InventorySnapshot {
+                device: DeviceInfo {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: "Test".into(),
+                    platform: Platform::Windows,
+                    architecture: "x86_64".into(),
+                },
+                scanned_at_unix_secs: 1,
+                apps: applications(vec![fixture("7-Zip", View::X64, InstallScope::User)]).unwrap(),
+                warnings: vec![COVERAGE.into()],
+            };
+            let mut failed = snapshot.clone();
+            merge_msix(&mut failed, Err("MSIX query failed".into())).unwrap();
+            assert_eq!(
+                failed.warnings,
+                vec![COVERAGE.to_owned(), "MSIX query failed".into()]
+            );
+            let records = vec![Record {
+                family: "Microsoft.WindowsTerminal_8wekyb3d8bbwe".into(),
+                name: "Windows Terminal".into(),
+                app_entries: 1,
+                ..Record::default()
+            }];
+            merge_msix(&mut snapshot, Ok(msix(records))).unwrap();
+            assert_eq!(snapshot.apps.len(), 2);
+            assert_eq!(snapshot.warnings, vec![LIBRARY_COVERAGE.to_owned()]);
+            assert!(
+                snapshot
+                    .apps
+                    .iter()
+                    .any(|app| app.source == InventorySource::WindowsMsix)
+            );
+        }
+
+        #[test]
         fn warnings_and_record_counts_are_bounded() {
             let mut warnings = vec![COVERAGE.into()];
             for i in 0..100 {
@@ -622,10 +705,16 @@ mod windows {
     }
 
     pub(super) fn scan(device: DeviceInfo) -> Result<InventorySnapshot, InventoryError> {
-        scan_with_icons(device).map(|local| local.snapshot)
+        registry(device).map(|local| local.snapshot)
     }
 
     pub(super) fn scan_with_icons(device: DeviceInfo) -> Result<LocalInventory, InventoryError> {
+        let mut local = registry(device)?;
+        merge_msix(&mut local.snapshot, crate::inventory_msix::scan())?;
+        Ok(local)
+    }
+
+    fn registry(device: DeviceInfo) -> Result<LocalInventory, InventoryError> {
         let mut warnings = vec![COVERAGE.into()];
         let mut entries = Vec::new();
         let mut visited = 0;

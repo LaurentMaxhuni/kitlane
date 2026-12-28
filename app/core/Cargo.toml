@@ -14,6 +14,8 @@ plist = "1.8"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+# Read-only PackageManager queries for current-user MSIX packages.
+windows = { version = "0.62", default-features = false, features = ["ApplicationModel", "ApplicationModel_Core", "Foundation_Collections", "Management_Deployment"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
